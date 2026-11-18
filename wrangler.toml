@@ -1,0 +1,16 @@
+name = "lumiere-bot"
+main = "index.js"
+compatibility_date = "2024-09-23"
+
+# Cloudflare D1 Database Binding
+# (Configured directly in Cloudflare Dashboard: Settings -> Bindings -> DB -> lumiere-db)
+[[d1_databases]]
+binding = "DB"
+database_name = "lumiere-db"
+
+# Cron Triggers (Every minute for queue dispatch, 1st of month for user directory digest)
+[triggers]
+crons = ["* * * * *", "0 0 1 * *"]
+
+# All credentials and runtime variables (BOT_TOKEN, ADMIN_IDS, SOURCE_ID, WORKER_URL)
+# are managed securely and loaded directly from your Cloudflare Workers Dashboard Settings.

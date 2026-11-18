@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+package-lock.json
+
+# Cloudflare Wrangler runtime & cache
+.wrangler/
+.dev.vars
+
+# Local environment & secrets
+.env
+.env.*
+
+# AI & IDE local workspace metadata
+.gemini/
+
+# OS files
+.DS_Store
+Thumbs.db

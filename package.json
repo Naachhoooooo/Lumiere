@@ -1,0 +1,16 @@
+{
+  "name": "lumiere-bot",
+  "version": "1.0.0",
+  "description": "Lumiere Bot — High-throughput Telegram Broadcast & Audience Telemetry Engine on Cloudflare Workers",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "devDependencies": {
+    "wrangler": "^3.107.0"
+  }
+}
+

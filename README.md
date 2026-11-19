@@ -151,11 +151,11 @@ Every `wrangler deploy` (or `git push` if you connect Cloudflare's native Git in
 
 ---
 
-## 💻 Option B: Local Hosting (wrangler dev)
+## 💻 Option B: Local Hosting (wrangler dev + local SQLite)
 
-This runs the full worker runtime on your machine using Cloudflare's local simulator, connecting to your **real remote D1 database**.
+This runs the full worker runtime on your machine using Cloudflare's local simulator with a **local SQLite database** — no Cloudflare account needed for the DB, completely offline-capable.
 
-> **Why not pure Node.js?** The codebase uses Cloudflare Workers APIs (`env.DB`, `fetch` handler, `scheduled` handler). `wrangler dev` is the correct local runtime for this.
+> **Why not pure Node.js?** The codebase uses Cloudflare Workers APIs (`env.DB`, `fetch` handler, `scheduled` handler). `wrangler dev` is the correct local runtime — it emulates the Workers environment and maps `env.DB` to a real local SQLite file automatically.
 
 ### Step 1 — Clone & Enter the Project
 
@@ -166,7 +166,7 @@ cd Lumiere
 
 ### Step 2 — Configure `wrangler.toml` for Local Dev
 
-Add the D1 binding so wrangler can connect to your remote DB:
+Add the D1 binding (the `database_id` is only used by `--remote` mode; for local SQLite any value works):
 
 ```toml
 name = "lumiere-bot"
@@ -176,23 +176,42 @@ compatibility_date = "2024-09-23"
 [[d1_databases]]
 binding = "DB"
 database_name = "lumiere-db"
-database_id = "YOUR_D1_UUID_HERE"
+database_id = "local"
 ```
 
-### Step 3 — Create a Local `.dev.vars` File
+### Step 3 — Seed the Local SQLite Database
 
-This file holds your secrets for local development (never commit this):
+Wrangler creates a local SQLite file at `.wrangler/state/v3/d1/` the first time you run `wrangler dev`. Apply the schema to it once:
+
+```bash
+# Apply schema to local SQLite (not remote)
+wrangler d1 execute lumiere-db --local --file=./schema.sql
+```
+
+Verify tables were created:
+```bash
+wrangler d1 execute lumiere-db --local --command="SELECT name FROM sqlite_master WHERE type='table'"
+```
+
+Expected output:
+```
+subscribers, telemetry_events, review_cards, queue_state, queue_items, source_config, broadcast_log
+```
+
+### Step 4 — Create a Local `.dev.vars` File
+
+This file holds your secrets for local development. **Never commit this file** (it's already in `.gitignore`):
 
 ```
 BOT_TOKEN=your_bot_token_here
 ADMIN_IDS=123456789,987654321
 SOURCE_ID=-1001234567890
-WORKER_URL=https://your-ngrok-url.ngrok-free.app
+WORKER_URL=https://your-tunnel-url.ngrok-free.app
 ```
 
-> `.dev.vars` is loaded automatically by `wrangler dev`. Add it to `.gitignore`.
+> `wrangler dev` loads `.dev.vars` automatically — no export or sourcing needed.
 
-### Step 4 — Start a Public Tunnel (Telegram needs HTTPS)
+### Step 5 — Start a Public Tunnel (Telegram needs HTTPS)
 
 Telegram can only send webhook updates to a public HTTPS URL. Use one of:
 
@@ -203,45 +222,61 @@ ngrok http 8787
 # Copy the https:// URL shown e.g. https://abc123.ngrok-free.app
 ```
 
-**Option 2 — Cloudflare Tunnel (free, no account limits)**
+**Option 2 — Cloudflare Tunnel (free, no signup)**
 ```bash
 # Install: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
 cloudflared tunnel --url http://localhost:8787
-# Copy the https://... URL shown
+# Copy the https://... trycloudflare.com URL shown
 ```
 
-Update `WORKER_URL` in `.dev.vars` with this URL.
+Update `WORKER_URL` in `.dev.vars` with this tunnel URL.
 
-### Step 5 — Start the Local Worker
+### Step 6 — Start the Local Worker with Local SQLite
 
 ```bash
-# Connect to your REAL remote D1 database (recommended — same data as production)
-wrangler dev --remote
-
-# OR use a local in-memory D1 copy (isolated, no production data)
+# Local SQLite — fully offline DB, no Cloudflare needed
 wrangler dev
 ```
 
+> The SQLite file lives at `.wrangler/state/v3/d1/lumiere-db/db.sqlite`. You can inspect it with any SQLite browser (e.g. [DB Browser for SQLite](https://sqlitebrowser.org/)).
+
 The worker starts at `http://localhost:8787`.
 
-### Step 6 — Register Telegram Webhook
+### Step 7 — Register Telegram Webhook
 
 Point Telegram at your tunnel URL:
 ```
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://YOUR-NGROK-URL.ngrok-free.app
+https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://YOUR-TUNNEL-URL
 ```
 
-### Step 7 — Test Cron Triggers Locally
+Verify:
+```
+https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo
+```
 
-`wrangler dev` doesn't fire crons automatically. Trigger them manually:
+### Step 8 — Test Cron Triggers Locally
+
+`wrangler dev` does not auto-fire cron triggers. Fire them manually in a second terminal:
+
 ```bash
-# In a second terminal, while wrangler dev is running:
+# Trigger the every-minute broadcast dispatcher
 curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"
+
+# Trigger the monthly subscriber report
+curl "http://localhost:8787/__scheduled?cron=0+0+1+*+*"
 ```
+
+### Switching Between Local SQLite and Remote D1
+
+| Mode | Command | DB used |
+|---|---|---|
+| Local SQLite | `wrangler dev` | `.wrangler/state/v3/d1/lumiere-db/db.sqlite` |
+| Remote Cloudflare D1 | `wrangler dev --remote` | Your live `lumiere-db` on Cloudflare |
+| Production deploy | `wrangler deploy` | Your live `lumiere-db` on Cloudflare |
 
 ### Stopping Local Dev
 
-When you stop `wrangler dev`, re-point the webhook back to your Cloudflare Worker:
+When you stop `wrangler dev` and want to restore the webhook to your Cloudflare Worker:
 ```
 https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://lumiere-bot.YOUR-SUBDOMAIN.workers.dev
 ```

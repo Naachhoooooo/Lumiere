@@ -1,1 +1,3 @@
-.gitignore
+schema.sql
+.wrangler/
+node_modules/

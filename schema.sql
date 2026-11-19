@@ -90,3 +90,4 @@ CREATE TABLE IF NOT EXISTS broadcast_log (
   elapsed REAL DEFAULT 0,
   completed_at INTEGER NOT NULL
 );
+

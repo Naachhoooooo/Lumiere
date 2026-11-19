@@ -1,6 +1,6 @@
 # 🎬 Lumiere Bot
 
-High-throughput Telegram Broadcast & Audience Telemetry Engine.
+Lumiere - Exclusive Media Distribution Node.
 Collects posts from a source channel/group, queues them with a smart drift window, and mass-forwards them to approved subscribers — with built-in reaction telemetry, two-way micro-pulse check-ins, and a full admin control panel inside Telegram.
 
 **Two hosting options:**

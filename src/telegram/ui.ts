@@ -112,8 +112,8 @@ export function buildAdminControlPanelText(sourceInfo: SourceInfo): string {
     `• <code>/config</code> — Optional sharing group/channel\n` +
     `• <code>/reload</code> — Sync source info &amp; moderators\n\n` +
     `💡 <i>Tip: Forward or upload media directly to this chat to start a broadcast queue anytime.</i>\n\n` +
-    `📡 <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
-    `🆔 <b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
+    `<b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
+    `<b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
   );
 }
 

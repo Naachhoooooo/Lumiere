@@ -50,8 +50,8 @@ export async function buildReloadSnapshotText(env: Env): Promise<string> {
   return (
     `🔄 <b>Credentials Synced</b>\n\n` +
     `<b>Moderators</b>\n${modLines.join('\n')}\n\n` +
-    `📡 <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
-    `🆔 <b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
+    `<b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
+    `<b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
   );
 }
 

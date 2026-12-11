@@ -138,17 +138,25 @@ export const CONFIG_CHAT_REQUEST_IDS = {
   CHANNEL: 102,
 } as const;
 
+export function formatDestinationType(chatType: string | null | undefined): string {
+  const t = String(chatType || '').toLowerCase();
+  if (t === 'channel') return 'Channel';
+  if (t === 'group' || t === 'supergroup') return 'Group';
+  return 'Unknown';
+}
+
 export function buildConfigPanelText(dest: SharingDestinationRecord | null): string {
   const currentBlock = dest
-    ? `• 🎯 <b>Destination:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
-      `• 🏷 <b>Type:</b> <code>${escapeHtml(dest.chatType)}</code>\n` +
+    ? `• 🎯 <b>Destination Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
+      `• 🏷 <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
       `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
       (dest.chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
       `• 🕒 <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>`
-    : `• 🎯 <b>Destination:</b> <i>None configured</i>`;
+    : `• 🎯 <b>Destination Name:</b> <i>None configured</i>\n` +
+      `• 🏷 <b>Type:</b> <i>Group or Channel</i>`;
 
   return (
-    `⚙️ <b>Sharing Destination Config</b>\n\n` +
+    `⚙️ <b>Sharing Configuration</b>\n\n` +
     `Every broadcast is mirrored to at most <b>one</b> optional sharing group or channel alongside your approved subscribers.\n\n` +
     `${currentBlock}\n\n` +
     `<i>Send <code>/config &lt;chat_id&gt;</code> or tap <b>Select Destination</b> below.</i>`

@@ -18,6 +18,7 @@ import {
   buildRemoveMultiMatchKeyboard,
   buildRemoveMultiMatchText,
   buildUserListText,
+  formatDestinationType,
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
   getLiveJobControlKeyboard,
@@ -274,9 +275,9 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `✅ <b>Sharing Destination Linked</b>\n\n` +
-        `• 🎯 <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
-        `• 🏷 <b>Type:</b> <code>${escapeHtml(chatType)}</code>\n` +
+      `✅ <b>Sharing Configuration Updated</b>\n\n` +
+        `• 🎯 <b>Destination Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+        `• 🏷 <b>Type:</b> <code>${formatDestinationType(chatType)}</code>\n` +
         `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
         (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
         `\nAll future broadcasts will automatically mirror to this destination.`,

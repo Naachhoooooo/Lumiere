@@ -151,6 +151,18 @@ export function formatTelegramHandle(username: string | null | undefined): strin
   return clean ? `@${clean}` : '';
 }
 
+const SUBSCRIBER_STATUS_LABELS: Record<string, string> = {
+  APPROVED: 'Active',
+  PENDING: 'Pending',
+  REJECTED: 'Rejected',
+  BLOCKED: 'Blocked',
+};
+
+export function formatSubscriberStatus(status: string | null | undefined): string {
+  const key = String(status || '').toUpperCase();
+  return SUBSCRIBER_STATUS_LABELS[key] ?? (status || 'Unknown');
+}
+
 /**
  * Constant-time string comparison using SHA-256 digests so differing lengths
  * never leak timing info or throw RangeError in crypto.subtle.timingSafeEqual.

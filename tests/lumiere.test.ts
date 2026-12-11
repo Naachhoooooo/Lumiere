@@ -7,6 +7,7 @@ import {
   VERSION,
   escapeHtml,
   formatDisplayName,
+  formatSubscriberStatus,
   formatTelegramHandle,
   getPreviousMonthWindowIST,
   timingSafeStringEqual,
@@ -90,11 +91,15 @@ describe('config helpers', () => {
     assert.equal(escapeHtml('<script>a & b</script>'), '&lt;script&gt;a &amp; b&lt;/script&gt;');
   });
 
-  it('formats display names and Telegram handles consistently', () => {
+  it('formats display names, Telegram handles, and subscriber statuses consistently', () => {
     assert.equal(formatDisplayName('Jane', 'Doe'), 'Jane Doe');
     assert.equal(formatDisplayName('', '', 'Moderator'), 'Moderator');
     assert.equal(formatTelegramHandle('@@rohan_m '), '@rohan_m');
     assert.equal(formatTelegramHandle(''), '');
+    assert.equal(formatSubscriberStatus('APPROVED'), 'Active');
+    assert.equal(formatSubscriberStatus('PENDING'), 'Pending');
+    assert.equal(formatSubscriberStatus('REJECTED'), 'Rejected');
+    assert.equal(formatSubscriberStatus('BLOCKED'), 'Blocked');
   });
 });
 

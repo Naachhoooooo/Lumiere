@@ -2,10 +2,41 @@
 // LUMIERE V12.1 — SUBSCRIBER PRIVATE CHAT HANDLER
 // ============================================================================
 
+import { formatSubscriberStatus } from '../config';
 import type { Env } from '../env';
 import type { TgMessage } from '../types/telegram';
-import { Repository } from '../db/repository';
+import { Repository, type SubscriberRecord } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
+
+function formatMembershipSince(user: SubscriberRecord): string {
+  const requestedOrApproved = user.approvedAt || user.requestedAt;
+  if (!requestedOrApproved) return 'Recent';
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  }).format(new Date(Number(requestedOrApproved)));
+}
+
+function buildActiveCard(user: SubscriberRecord, introText: string): string {
+  return (
+    `🎬 <b>Lumiere Exclusive Network</b>\n\n` +
+    `${introText}\n\n` +
+    `• <b>Status:</b> <code>${formatSubscriberStatus('APPROVED')}</code>\n` +
+    `• <b>Lifetime Receipts:</b> <code>${user.totalDeliveries}</code>\n` +
+    `• <b>Membership:</b> <code>Since ${formatMembershipSince(user)}</code>`
+  );
+}
+
+function buildAccessRequestPrompt(env: Env, chatId: number): Promise<unknown> {
+  return TelegramAPI.sendMessage(
+    env,
+    chatId,
+    `<b>Welcome to Lumiere</b>\n\n` +
+      `This is a private media distribution bridge. To receive automated release updates, please submit an access request below.`,
+    { inline_keyboard: [[{ text: 'Request Access', callback_data: 'req_access' }]] }
+  );
+}
 
 export async function handleRegularUserMessage(
   env: Env,
@@ -16,13 +47,7 @@ export async function handleRegularUserMessage(
   const user = await Repository.getUser(env, chatId);
 
   if (!user) {
-    await TelegramAPI.sendMessage(
-      env,
-      chatId,
-      `<b>Welcome to Lumiere</b>\n\n` +
-        `This is a private media distribution bridge. To receive automated release updates, please submit an access request below.`,
-      { inline_keyboard: [[{ text: 'Request Access', callback_data: 'req_access' }]] }
-    );
+    await buildAccessRequestPrompt(env, chatId);
     return;
   }
 
@@ -33,17 +58,13 @@ export async function handleRegularUserMessage(
       await TelegramAPI.sendMessage(
         env,
         chatId,
-        `<b>Welcome Back — Subscription Restored</b>\n\n` +
-          `Your account has been reactivated. All new releases will be delivered to this chat automatically.`
+        buildActiveCard(
+          user,
+          'Welcome back — your subscription has been restored. All new releases will be delivered to this chat automatically.'
+        )
       );
     } else {
-      await TelegramAPI.sendMessage(
-        env,
-        chatId,
-        `<b>Welcome to Lumiere</b>\n\n` +
-          `This is a private media distribution bridge. To receive automated release updates, please submit an access request below.`,
-        { inline_keyboard: [[{ text: 'Request Access', callback_data: 'req_access' }]] }
-      );
+      await buildAccessRequestPrompt(env, chatId);
     }
     return;
   }
@@ -52,8 +73,9 @@ export async function handleRegularUserMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `<b>Status: Pending Review</b>\n\n` +
-        `Your access request is currently awaiting moderator approval. You will receive a notification as soon as access is granted.`
+      `🎬 <b>Lumiere Exclusive Network</b>\n\n` +
+        `Your access request is currently awaiting moderator approval. You will receive a notification as soon as access is granted.\n\n` +
+        `• <b>Status:</b> <code>${formatSubscriberStatus(user.status)}</code>`
     );
     return;
   }
@@ -62,30 +84,21 @@ export async function handleRegularUserMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `<b>Access Declined</b>\n\n` +
-        `Your request to join this distribution network was not approved by the moderators.`
+      `🎬 <b>Lumiere Exclusive Network</b>\n\n` +
+        `Your request to join this distribution network was not approved by the moderators.\n\n` +
+        `• <b>Status:</b> <code>${formatSubscriberStatus(user.status)}</code>`
     );
     return;
   }
 
   if (user.status === 'APPROVED') {
-    const requestedOrApproved = user.approvedAt || user.requestedAt;
-    const membershipDate = requestedOrApproved
-      ? new Intl.DateTimeFormat('en-US', {
-          month: 'short',
-          year: 'numeric',
-          timeZone: 'Asia/Kolkata',
-        }).format(new Date(Number(requestedOrApproved)))
-      : 'Recent';
-
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `🎬 <b>Lumiere Exclusive Network</b>\n\n` +
-        `All new releases and updates are automatically delivered directly to this chat.\n\n` +
-        `• <b>Status:</b> <code>Approved Active</code>\n` +
-        `• <b>Lifetime Receipts:</b> <code>${user.totalDeliveries}</code>\n` +
-        `• <b>Membership:</b> <code>Since ${membershipDate}</code>`
+      buildActiveCard(
+        user,
+        'All new releases and updates are automatically delivered directly to this chat.'
+      )
     );
   }
 }

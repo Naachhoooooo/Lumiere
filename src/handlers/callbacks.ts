@@ -489,7 +489,7 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
     await TelegramAPI.sendMessage(
       env,
       adminId,
-      `🎯 <b>Select Sharing Destination</b>\n\nChoose a group or channel below, or send <code>/config &lt;chat_id&gt;</code>.`,
+      `<b>Select Sharing Destination</b>\n\nChoose a group or channel below, or send <code>/config &lt;chat_id&gt;</code>.`,
       getConfigPickerKeyboard()
     );
     return;

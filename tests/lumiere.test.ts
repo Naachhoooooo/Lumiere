@@ -338,18 +338,22 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
   it('builds clean inline config card and admin-free group picker', () => {
     const inlineNoDest = getConfigInlineKeyboard(false);
     assert.equal(inlineNoDest.inline_keyboard.length, 1);
+    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.text, 'Select Destination');
     assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.callback_data, 'cfg_select');
 
     const inlineWithDest = getConfigInlineKeyboard(true);
     assert.equal(inlineWithDest.inline_keyboard.length, 2);
+    assert.equal(inlineWithDest.inline_keyboard[1]?.[0]?.text, 'Remove Destination');
     assert.equal(inlineWithDest.inline_keyboard[1]?.[0]?.callback_data, 'cfg_clear');
 
     const kb = getConfigPickerKeyboard();
     const row1 = kb.keyboard[0]!;
+    assert.equal(row1[0]?.text, 'Select Group');
     assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
     assert.equal(row1[0]?.request_chat?.bot_administrator_rights, undefined);
+    assert.equal(row1[1]?.text, 'Select Channel');
     assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
-    assert.equal(kb.keyboard[1]?.[0]?.text, '✖️ Cancel');
+    assert.equal(kb.keyboard[1]?.[0]?.text, 'Cancel');
   });
 
   it('ignores non-admin chat_shared payloads', async () => {

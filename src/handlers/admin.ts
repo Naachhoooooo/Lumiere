@@ -122,17 +122,17 @@ export async function handleAdminMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `ℹ️ <b>Usage:</b> <code>/config</code>, <code>/config &lt;chat_id&gt;</code>, or <code>/config clear</code>\n\n` +
+      `<b>Usage:</b> <code>/config</code>, <code>/config &lt;chat_id&gt;</code>, or <code>/config clear</code>\n\n` +
         `• Example: <code>/config -1001234567890</code>`
     );
     return;
   }
 
-  if (text === '✖️ Cancel') {
+  if (text === 'Cancel' || text === '✖️ Cancel') {
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `✖️ <b>Picker Closed</b>`,
+      `<b>Picker Closed</b>`,
       { remove_keyboard: true }
     );
     return;
@@ -211,8 +211,8 @@ async function clearSharingDestinationAndReply(env: Env, adminChatId: number): P
     env,
     adminChatId,
     removed
-      ? `🗑 <b>Sharing Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
-      : `ℹ️ <b>No Destination Configured</b>\n\nNo sharing group or channel was linked.`,
+      ? `<b>Sharing Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
+      : `<b>No Destination Configured</b>\n\nNo sharing group or channel was linked.`,
     { remove_keyboard: true }
   );
 }
@@ -232,7 +232,7 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `⚠️ <b>Invalid Chat ID</b>\n\nGroup and channel IDs must be negative (for example <code>-1001234567890</code>).`,
+      `<b>Invalid Chat ID</b>\n\nGroup and channel IDs must be negative (for example <code>-1001234567890</code>).`,
       cleanupMarkup
     );
     return;
@@ -242,7 +242,7 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `⚠️ <b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the sharing destination.`,
+      `<b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the sharing destination.`,
       cleanupMarkup
     );
     return;
@@ -253,7 +253,7 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `⚠️ <b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot is a member of <code>${escapeHtml(targetId)}</code> (or admin with post permission for channels), then try again.`,
+      `<b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot is a member of <code>${escapeHtml(targetId)}</code> (or admin with post permission for channels), then try again.`,
       cleanupMarkup
     );
     return;
@@ -275,11 +275,11 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `✅ <b>Sharing Configuration Updated</b>\n\n` +
-        `• 🎯 <b>Destination Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
-        `• 🏷 <b>Type:</b> <code>${formatDestinationType(chatType)}</code>\n` +
-        `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
-        (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
+      `<b>Sharing Configuration Updated</b>\n\n` +
+        `• <b>Destination Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+        `• <b>Type:</b> <code>${formatDestinationType(chatType)}</code>\n` +
+        `• <b>Chat ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
+        (chatUsername ? `• <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
         `\nAll future broadcasts will automatically mirror to this destination.`,
       { remove_keyboard: true }
     );

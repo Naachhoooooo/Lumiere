@@ -147,16 +147,16 @@ export function formatDestinationType(chatType: string | null | undefined): stri
 
 export function buildConfigPanelText(dest: SharingDestinationRecord | null): string {
   const currentBlock = dest
-    ? `• 🎯 <b>Destination Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
-      `• 🏷 <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
-      `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
-      (dest.chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
-      `• 🕒 <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>`
-    : `• 🎯 <b>Destination Name:</b> <i>None configured</i>\n` +
-      `• 🏷 <b>Type:</b> <i>Group or Channel</i>`;
+    ? `• <b>Destination Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
+      `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
+      `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
+      (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
+      `• <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>`
+    : `• <b>Destination Name:</b> <i>None configured</i>\n` +
+      `• <b>Type:</b> <i>Group or Channel</i>`;
 
   return (
-    `⚙️ <b>Sharing Configuration</b>\n\n` +
+    `<b>Sharing Configuration</b>\n\n` +
     `Every broadcast is mirrored to at most <b>one</b> optional sharing group or channel alongside your approved subscribers.\n\n` +
     `${currentBlock}\n\n` +
     `<i>Send <code>/config &lt;chat_id&gt;</code> or tap <b>Select Destination</b> below.</i>`
@@ -165,10 +165,10 @@ export function buildConfigPanelText(dest: SharingDestinationRecord | null): str
 
 export function getConfigInlineKeyboard(hasDestination: boolean): InlineKeyboardMarkup {
   const rows: InlineKeyboardMarkup['inline_keyboard'] = [
-    [{ text: '🎯 Select Destination', callback_data: 'cfg_select' }],
+    [{ text: 'Select Destination', callback_data: 'cfg_select' }],
   ];
   if (hasDestination) {
-    rows.push([{ text: '🗑 Remove Destination', callback_data: 'cfg_clear' }]);
+    rows.push([{ text: 'Remove Destination', callback_data: 'cfg_clear' }]);
   }
   return { inline_keyboard: rows };
 }
@@ -181,7 +181,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
     keyboard: [
       [
         {
-          text: '👥 Select Group',
+          text: 'Select Group',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.GROUP,
             chat_is_channel: false,
@@ -190,7 +190,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
           },
         },
         {
-          text: '📢 Select Channel',
+          text: 'Select Channel',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.CHANNEL,
             chat_is_channel: true,
@@ -199,7 +199,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
           },
         },
       ],
-      [{ text: '✖️ Cancel' }],
+      [{ text: 'Cancel' }],
     ],
     resize_keyboard: true,
     one_time_keyboard: true,

@@ -245,7 +245,7 @@ export function buildActiveJobText(job: ActiveJobSnapshot): string {
   const statusBadge = job.status === 'QUEUED' ? '🕒 Queued' : '🚀 Dispatching';
 
   return (
-    `${statusBadge} <b>Broadcast Job #${job.id}</b>\n\n` +
+    `${statusBadge} <b>Broadcast</b>\n\n` +
     `<code>[${bar}]</code>\n\n` +
     `• 📡 <b>Origin:</b> <code>${escapeHtml(job.sourceTitle)}</code>\n` +
     `• 📦 <b>Batch Size:</b> <code>${job.totalItems}</code> item(s)\n` +

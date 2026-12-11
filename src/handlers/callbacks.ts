@@ -387,7 +387,7 @@ async function handleQueueControlCallback(env: Env, cq: TgCallbackQuery): Promis
     await TelegramAPI.answerCallbackQuery(
       env,
       queryId,
-      `Dispatching ${res.itemCount} item(s) (Job #${res.jobId})...`
+      `Dispatching ${res.itemCount} item(s)...`
     );
     return;
   }

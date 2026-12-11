@@ -110,7 +110,7 @@ export async function handleAdminMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `🚀 <b>Dispatch Triggered</b>\n\nFrozen <code>${res.itemCount}</code> item(s) into Job <code>#${res.jobId}</code>. Delivery is starting now.`
+      `🚀 <b>Dispatch Triggered</b>\n\nFrozen <code>${res.itemCount}</code> item(s) for dispatch. Delivery is starting now.`
     );
     return;
   }

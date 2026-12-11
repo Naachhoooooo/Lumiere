@@ -589,7 +589,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     await syncQueuePanelsAcrossAdmins(
       this.env,
       panels,
-      `<b>Broadcast Dispatched</b> (Job #${queued.id})\n\nProcessing ${queued.total_items} queued item(s) for delivery to ${approvedCount} active subscriber(s)...`,
+      `🚀 <b>Broadcast Dispatched</b>\n\nProcessing <code>${queued.total_items}</code> queued item(s) for delivery to <code>${approvedCount}</code> active subscriber(s)...`,
       null
     );
     used += panels.length;
@@ -875,7 +875,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     await this.flushPendingD1Commits(5).catch(() => {});
 
     const errMsg =
-      `<b>Broadcast Aborted — Source Error</b> (Job #${job.id})\n\n` +
+      `⚠️ <b>Broadcast Aborted — Source Error</b>\n\n` +
       `Telegram rejected copying from the source channel:\n` +
       `<code>${escapeHtml(fatalError)}</code>\n\n` +
       `Check that the source channel allows forwarding/copying and the messages were not deleted.`;
@@ -991,12 +991,12 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     const elapsedDisplay = (elapsed / 1000).toFixed(1);
     const reached = Math.max(0, Number(freshJob.total_subscribers) - Number(freshJob.blocked_count));
     const summary =
-      `<b>Broadcast Complete</b> (Job #${freshJob.id})\n\n` +
-      `• <b>Items Processed:</b> ${freshJob.total_items} / ${freshJob.total_items}\n` +
-      `• <b>Subscribers Reached:</b> ${reached}\n` +
-      `• <b>Total Deliveries:</b> ${freshJob.sent_count}\n` +
-      `• <b>Failed / Blocked:</b> ${freshJob.failed_count} (${freshJob.blocked_count} blocked)\n` +
-      `• <b>Elapsed Time:</b> ${elapsedDisplay}s`;
+      `✅ <b>Broadcast Complete</b>\n\n` +
+      `• 📦 <b>Items Processed:</b> <code>${freshJob.total_items} / ${freshJob.total_items}</code>\n` +
+      `• 👥 <b>Subscribers Reached:</b> <code>${reached}</code>\n` +
+      `• 📬 <b>Total Deliveries:</b> <code>${freshJob.sent_count}</code>\n` +
+      `• ⚠️ <b>Failed / Blocked:</b> <code>${freshJob.failed_count}</code> (${freshJob.blocked_count} blocked)\n` +
+      `• ⏱ <b>Elapsed Time:</b> <code>${elapsedDisplay}s</code>`;
 
     await broadcastToAdmins(this.env, summary);
     await this.scheduleNextAlarm(500);

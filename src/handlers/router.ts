@@ -1,0 +1,138 @@
+// ============================================================================
+// LUMIERE V12.1 — TELEGRAM UPDATE ROUTER
+// ============================================================================
+
+import { getCreds, type Env } from '../env';
+import type { TgMessage, TgUpdate } from '../types/telegram';
+import { Repository } from '../db/repository';
+import { getBroadcasterStub, handleAdminMessage } from './admin';
+import { handleCallbackQuery } from './callbacks';
+import { handleBotChatMemberUpdate, handleMessageReaction } from './telemetry';
+import { handleRegularUserMessage } from './user';
+
+function isBroadcastablePost(msg: TgMessage | undefined): boolean {
+  if (!msg) return false;
+
+  if (
+    msg.pinned_message ||
+    msg.new_chat_members ||
+    msg.left_chat_member ||
+    msg.new_chat_title ||
+    msg.new_chat_photo ||
+    msg.delete_chat_photo ||
+    msg.group_chat_created ||
+    msg.supergroup_chat_created ||
+    msg.channel_chat_created ||
+    msg.message_auto_delete_timer_changed ||
+    msg.migrate_to_chat_id ||
+    msg.migrate_from_chat_id ||
+    msg.forum_topic_created ||
+    msg.forum_topic_closed ||
+    msg.forum_topic_reopened ||
+    msg.forum_topic_edited
+  ) {
+    return false;
+  }
+
+  return Boolean(
+    msg.text ||
+      msg.caption ||
+      msg.photo ||
+      msg.document ||
+      msg.video ||
+      msg.audio ||
+      msg.animation ||
+      msg.voice ||
+      msg.video_note ||
+      msg.sticker ||
+      msg.poll ||
+      msg.location ||
+      msg.venue ||
+      msg.contact
+  );
+}
+
+function isAuthorizedGroupSourceSender(msg: TgMessage, adminIds: number[]): boolean {
+  if (msg.chat.type !== 'group' && msg.chat.type !== 'supergroup') {
+    return true;
+  }
+  // Allow anonymous group admin or linked-channel automatic posts
+  if (msg.sender_chat && String(msg.sender_chat.id) === String(msg.chat.id)) {
+    return true;
+  }
+  if (!msg.from || msg.from.is_bot) {
+    return false;
+  }
+  return adminIds.includes(Number(msg.from.id));
+}
+
+async function handleSourcePost(env: Env, post: TgMessage, fromMessageUpdate: boolean): Promise<void> {
+  if (!isBroadcastablePost(post)) return;
+  const { SOURCE_ID, ADMIN_IDS } = getCreds(env);
+  if (!SOURCE_ID || String(post.chat.id) !== SOURCE_ID) return;
+
+  if (fromMessageUpdate && !isAuthorizedGroupSourceSender(post, ADMIN_IDS)) {
+    return;
+  }
+
+  const sourceInfo = await Repository.ensureSourceSynced(env, post.chat, false);
+
+  const stub = getBroadcasterStub(env);
+  await stub.enqueuePost(
+    String(post.chat.id),
+    sourceInfo.sourceTitle,
+    Number(post.message_id),
+    post.media_group_id ? String(post.media_group_id) : null
+  );
+}
+
+export async function routeTelegramUpdate(
+  env: Env,
+  ctx: ExecutionContext,
+  update: TgUpdate
+): Promise<void> {
+  const { SOURCE_ID, ADMIN_IDS } = getCreds(env);
+
+  const fromUser = update.message?.from || update.callback_query?.from;
+  if (fromUser && !fromUser.is_bot && !ADMIN_IDS.includes(Number(fromUser.id))) {
+    ctx.waitUntil(Repository.recordApprovedUserActivity(env, fromUser));
+  }
+
+  if (update.message_reaction) {
+    await handleMessageReaction(env, update.message_reaction);
+    return;
+  }
+
+  if (update.my_chat_member) {
+    await handleBotChatMemberUpdate(env, update.my_chat_member);
+    return;
+  }
+
+  if (update.callback_query) {
+    await handleCallbackQuery(env, ctx, update.callback_query);
+    return;
+  }
+
+  if (update.channel_post) {
+    await handleSourcePost(env, update.channel_post, false);
+    return;
+  }
+
+  if (update.message) {
+    if (SOURCE_ID && String(update.message.chat.id) === SOURCE_ID) {
+      await handleSourcePost(env, update.message, true);
+      return;
+    }
+
+    if (update.message.chat.type !== 'private') return;
+    if (update.message.from?.is_bot) return;
+    if (!isBroadcastablePost(update.message)) return;
+
+    const chatId = Number(update.message.chat.id);
+    if (ADMIN_IDS.includes(chatId)) {
+      await handleAdminMessage(env, chatId, (update.message.text || '').trim());
+    } else {
+      await handleRegularUserMessage(env, ctx, update.message);
+    }
+  }
+}

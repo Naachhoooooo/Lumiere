@@ -1,358 +1,218 @@
-# 🎬 Lumiere Bot
+<div align="center">
 
-Lumiere - Exclusive Media Distribution Node.
-Collects posts from a source channel/group, queues them with a smart drift window, and mass-forwards them to approved subscribers — with built-in reaction telemetry, two-way micro-pulse check-ins, and a full admin control panel inside Telegram.
+# 🎬 Lumiere
 
-**Two hosting options:**
+**A serverless Telegram media-distribution bot that runs entirely on Cloudflare's free tier.**
 
-| | ☁️ Cloudflare Workers | 💻 Local (wrangler dev) |
-|---|---|---|
-| Cost | Free (CF free tier) | Free |
-| Uptime | 24/7 serverless | While your computer is on |
-| DB | Cloudflare D1 (remote) | Cloudflare D1 (remote) |
-| Cron | Native CF triggers | `wrangler dev --test-scheduled` |
-| Public URL | Auto (`.workers.dev`) | Needs ngrok / CF Tunnel |
-| Deploy | `wrangler deploy` | `wrangler dev` |
+Post once in a source channel. Lumiere batches it, waits for stragglers, and delivers it to every approved subscriber, with rate-limit-aware pacing and no servers to run.
 
----
+![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![D1](https://img.shields.io/badge/Cloudflare-D1-F38020?logo=cloudflare&logoColor=white)
+![Durable Objects](https://img.shields.io/badge/Durable%20Objects-SQLite-F38020?logo=cloudflare&logoColor=white)
+![Dependencies](https://img.shields.io/badge/runtime%20deps-0-brightgreen)
+![Version](https://img.shields.io/badge/version-12.1.0-blue)
 
-## 📁 Core Files
-
-```
-lumiere-bot/
-├── index.js          # Worker entry point — fetch webhook + scheduled cron
-├── broadcaster.js    # Wave-based subrequest dispatcher (30-subrequest ceiling, relay chain)
-├── config.js         # Pacing config, getCreds(), IST formatter, helpers
-├── database.js       # D1 storage engine — users, queue, telemetry, review cards
-├── handlers.js       # Telegram update router — admin panel, callbacks, source posts
-├── telegram.js       # Telegram Bot API HTTP wrapper
-├── ui.js             # Inline keyboards & subscriber approval cards
-└── wrangler.toml     # Cloudflare Worker config (name, entry point, compat date)
-```
+</div>
 
 ---
 
-## ⚙️ Prerequisites (Both Options)
+## Overview
 
-### 1. Telegram Bot
-- Create a bot via [@BotFather](https://t.me/BotFather) → copy the **Bot Token**
-- Enable these in BotFather for your bot:
-  - `Allow Groups` → ✅
-  - `Group Privacy` → off (so it can read group messages)
+Lumiere is a private content-distribution node. A moderator posts media to a **source channel or group**; Lumiere collects posts into a short batching window, freezes them into an immutable job, and copies them to every **approved** subscriber using Telegram's bulk `copyMessages` API.
 
-### 2. Get Your IDs
-- **Admin Telegram ID** — send a message to [@userinfobot](https://t.me/userinfobot)
-- **Source Channel/Group ID** — forward a message from it to [@userinfobot](https://t.me/userinfobot)
+It is built for the Cloudflare Workers **free plan**: zero runtime dependencies, no polling loop, and no idle cron. Dispatch is driven by exact-time Durable Object alarms.
 
-### 3. Node.js & Wrangler
-```bash
-# Install Node.js (v18+) if not already installed: https://nodejs.org
-node -v
+## Features
 
-# Install wrangler globally
-npm install -g wrangler
-```
-
-### 4. Cloudflare Account
-- Free account at [cloudflare.com](https://cloudflare.com)
-- Log in via CLI:
-```bash
-wrangler login
-```
-
-### 5. Create the D1 Database (one-time)
-```bash
-# Create the database
-wrangler d1 create lumiere-db
-
-# Note the database_id from the output — you'll need it for wrangler.toml
-```
-
-Then apply the schema (copy schema.sql from this repo's git history, or run manually):
-```bash
-wrangler d1 execute lumiere-db --remote --file=./schema.sql
-```
-
-> **Already have a DB?** Skip this. Just note your existing `database_id` from the Cloudflare dashboard (Storage & Databases → D1 → lumiere-db → Settings).
-
----
-
-## ☁️ Option A: Cloudflare Workers (Production)
-
-### Step 1 — Configure `wrangler.toml`
-
-Your current `wrangler.toml` is intentionally minimal. All secrets live in the Cloudflare dashboard. No changes needed unless you're setting up fresh — in that case add the D1 binding:
-
-```toml
-name = "lumiere-bot"
-main = "index.js"
-compatibility_date = "2024-09-23"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "lumiere-db"
-database_id = "YOUR_D1_UUID_HERE"
-```
-
-> Run `wrangler d1 info lumiere-db` to get the UUID.
-
-### Step 2 — Set Environment Variables in Cloudflare Dashboard
-
-Go to **Workers & Pages → lumiere-bot → Settings → Variables and Secrets**:
-
-| Name | Type | Value |
-|---|---|---|
-| `BOT_TOKEN` | Secret | Your Telegram bot token from BotFather |
-| `ADMIN_IDS` | Variable | Comma-separated Telegram user IDs e.g. `123456,789012` |
-| `SOURCE_ID` | Variable | Channel or supergroup ID e.g. `-1001234567890` |
-| `WORKER_URL` | Variable | `https://lumiere-bot.YOUR-SUBDOMAIN.workers.dev` |
-
-### Step 3 — Set Cron Triggers in Cloudflare Dashboard
-
-Go to **Settings → Trigger events → Cron triggers → Add**:
-
-| Expression | Purpose |
+| | |
 |---|---|
-| `* * * * *` | Broadcast dispatcher (every minute) |
-| `0 0 1 * *` | Monthly subscriber list report |
+| **Smart batching window** | A 5-minute collection window auto-extends as new posts arrive, up to a 20-minute hard ceiling. Admins can also extend it manually or dispatch immediately. |
+| **Album-aware chunking** | Messages are split into chunks of up to 100 IDs per `copyMessages` call, and media albums (`media_group_id`) are never split across chunks. |
+| **Immutable job snapshots** | Posts that arrive mid-broadcast open a fresh window instead of altering a running job. |
+| **Idempotent wave commits** | Wave cursor advancement, retry checkpoints, and pending D1 stats commit atomically in DO SQLite before flushing to D1, preventing duplicate deliveries on alarm retries. |
+| **429-safe delivery** | On a Telegram rate limit, the exact `{user, next chunk}` checkpoint is saved and an alarm is rescheduled. Nothing blocks on `sleep()`, and no subscriber is skipped. |
+| **Adaptive pacing** | Waves are paced to ~22 msg/s, under Telegram's ~30 msg/s limit, with a 5-socket worker pool under Cloudflare's 6-connection cap. |
+| **Moderated onboarding** | Users request access, and any admin can approve or reject from an inline card. The transition is atomic, so two admins tapping at once can't double-process. |
+| **Safe `/remove`** | Two-step removal by numeric ID or `@username`, with duplicate-handle disambiguation, protection for admins, and an audit-trail event. |
+| **Analytics** | `/insights` shows reach, engagement, reactions, churn and rejoins. `/userlist` shows a directory summary. |
+| **Monthly report + backup** | On the 1st of each month at 10:00 IST, a cron sends all admins an executive report plus a restorable D1 `.sql` backup, and prunes telemetry older than 90 days. |
 
-### Step 4 — Deploy
+## Architecture
 
-```bash
-cd lumiere-bot
-wrangler deploy
+```mermaid
+flowchart LR
+    TG[Telegram] -- "webhook + secret token" --> W[Worker<br/>fetch handler]
+    W --> R{Router}
+    R -- "source post" --> DO[(BroadcastCoordinator<br/>SQLite Durable Object)]
+    R -- "admin / user / callback" --> D1[(D1<br/>subscribers, telemetry, logs)]
+    DO -- "alarm: one wave at a time" --> TGAPI[Telegram Bot API<br/>copyMessages]
+    DO -- "cursor + outcomes" --> D1
+    CRON[Cron<br/>1st of month] --> REP[Monthly report<br/>+ .sql backup] --> D1
+    REP --> TGAPI
 ```
 
-Output confirms:
+**Why this split?**
+- **D1** is the system of record: subscribers, telemetry, broadcast history. The `(status, id)` index gives $O(\log N)$ keyset pagination for broadcast waves.
+- **A single SQLite Durable Object** owns the live queue, frozen jobs, retry checkpoints, pending D1 wave commits, and alarms, so there is exactly one writer and no race on queue state.
+- **Alarms replace cron polling.** The Worker only wakes up when there is something to send.
+
+### Broadcast lifecycle
+
+1. A post lands in the source chat → `enqueuePost` opens (or extends) the collection window.
+2. The window expires, or an admin runs `/broadcast_now` → the queue is **frozen** into a job with album-aware chunks.
+3. Each alarm processes **one wave**: it dynamically caps `copyMessages` calls against the remaining subrequest budget (under the free-tier limit of 50) and splits oversized (>40 chunk) batches across waves seamlessly.
+4. Cursor advancement, retry checkpoints, and pending D1 stats are committed synchronously in DO SQLite, then flushed to D1 in a single batch.
+5. When no work is left, the job completes, is logged, and every admin gets a summary.
+
+## Tech stack
+
+- **Runtime:** Cloudflare Workers (TypeScript, `strict`, `noUncheckedIndexedAccess`)
+- **Storage:** Cloudflare D1 + SQLite-backed Durable Objects
+- **Scheduling:** Durable Object alarms + one monthly Cron Trigger
+- **Observability:** Structured JSON logs + Cloudflare Workers Logs & Traces
+- **Dependencies:** Zero runtime dependencies (`wrangler`, `typescript` as dev tooling)
+
+## Project structure
+
 ```
-Deployed lumiere-bot triggers
-  https://lumiere-bot.YOUR-SUBDOMAIN.workers.dev
-  schedule: * * * * *
-  schedule: 0 0 1 * *
+Lumiere/
+├── .agents/rules/               # Deployment & migration rules
+├── AGENTS.md                    # Free-tier invariants & coding rules
+├── migrations/                  # D1 schema + indexes (idempotent, non-destructive)
+├── scripts/
+│   ├── run-tests.mjs            # Fast esbuild + node:test runner
+│   └── setup-webhook.mjs        # set / inspect / delete the Telegram webhook
+├── src/
+│   ├── index.ts                 # Worker entry: health probe, authed webhook, cron
+│   ├── config.ts                # tuning constants, structured logger, IST helpers
+│   ├── env.ts                   # CloudFlare.Env augmentation + credential parser
+│   ├── do/
+│   │   ├── broadcaster.ts       # BroadcastCoordinator: queue, jobs, alarms, waves
+│   │   ├── chunker.ts           # album-aware 100-message chunking
+│   │   └── schema.ts            # DO SQLite schema (zero-write cold start)
+│   ├── db/repository.ts         # all D1 access (indexed, batched)
+│   ├── handlers/                # router, admin, callbacks, user, telemetry, report
+│   └── telegram/                # Bot API client + UI builders
+├── tests/lumiere.test.ts        # Unit tests (chunker, auth, SQL backup, config)
+├── UPGRADING.md                 # Zero-downtime v11 → v12.1 upgrade guide
+└── wrangler.jsonc
 ```
 
-### Step 5 — Register Telegram Webhook
+## Getting started
 
-Open in your browser (replace values):
-```
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://lumiere-bot.YOUR-SUBDOMAIN.workers.dev
-```
+### Prerequisites
+- A Cloudflare account (free plan is enough)
+- A Telegram bot token from [@BotFather](https://t.me/BotFather)
+- Node.js 20+ and `npm`
 
-Verify it's registered:
-```
-https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo
-```
-
-You should see `"url": "https://lumiere-bot..."` and `"pending_update_count": 0`.
-
-### Future Deployments
-
-Every `wrangler deploy` (or `git push` if you connect Cloudflare's native Git integration via Settings → Builds → Connect) will update the live worker.
-
----
-
-## 💻 Option B: Local Hosting (wrangler dev + local SQLite)
-
-This runs the full worker runtime on your machine using Cloudflare's local simulator with a **local SQLite database** — no Cloudflare account needed for the DB, completely offline-capable.
-
-> **Why not pure Node.js?** The codebase uses Cloudflare Workers APIs (`env.DB`, `fetch` handler, `scheduled` handler). `wrangler dev` is the correct local runtime — it emulates the Workers environment and maps `env.DB` to a real local SQLite file automatically.
-
-### Step 1 — Clone & Enter the Project
+### 1. Install
 
 ```bash
 git clone https://github.com/Naachhoooooo/Lumiere.git
 cd Lumiere
+npm install
 ```
 
-### Step 2 — Configure `wrangler.toml` for Local Dev
+### 2. Create or link the database
 
-Add the D1 binding (the `database_id` is only used by `--remote` mode; for local SQLite any value works):
-
-```toml
-name = "lumiere-bot"
-main = "index.js"
-compatibility_date = "2024-09-23"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "lumiere-db"
-database_id = "local"
-```
-
-### Step 3 — Seed the Local SQLite Database
-
-Wrangler creates a local SQLite file at `.wrangler/state/v3/d1/` the first time you run `wrangler dev`. Apply the schema to it once:
-
+For a fresh setup:
 ```bash
-# Apply schema to local SQLite (not remote)
-wrangler d1 execute lumiere-db --local --file=./schema.sql
+npx wrangler d1 create lumiere-db
 ```
-
-Verify tables were created:
+Copy your database UUID into `d1_databases[0].database_id` in [wrangler.jsonc](wrangler.jsonc), then apply the schema:
 ```bash
-wrangler d1 execute lumiere-db --local --command="SELECT name FROM sqlite_master WHERE type='table'"
+npm run db:migrate:remote
 ```
+*(Upgrading an existing Lumiere deployment? See [UPGRADING.md](UPGRADING.md).)*
 
-Expected output:
-```
-subscribers, telemetry_events, review_cards, queue_state, queue_items, source_config, broadcast_log
-```
+### 3. Configure secrets and variables
 
-### Step 4 — Create a Local `.dev.vars` File
-
-This file holds your secrets for local development. **Never commit this file** (it's already in `.gitignore`):
-
-```
-BOT_TOKEN=your_bot_token_here
-ADMIN_IDS=123456789,987654321
-SOURCE_ID=-1001234567890
-WORKER_URL=https://your-tunnel-url.ngrok-free.app
-```
-
-> `wrangler dev` loads `.dev.vars` automatically — no export or sourcing needed.
-
-### Step 5 — Start a Public Tunnel (Telegram needs HTTPS)
-
-Telegram can only send webhook updates to a public HTTPS URL. Use one of:
-
-**Option 1 — ngrok (easiest)**
-```bash
-# Install: https://ngrok.com/download
-ngrok http 8787
-# Copy the https:// URL shown e.g. https://abc123.ngrok-free.app
-```
-
-**Option 2 — Cloudflare Tunnel (free, no signup)**
-```bash
-# Install: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
-cloudflared tunnel --url http://localhost:8787
-# Copy the https://... trycloudflare.com URL shown
-```
-
-Update `WORKER_URL` in `.dev.vars` with this tunnel URL.
-
-### Step 6 — Start the Local Worker with Local SQLite
-
-```bash
-# Local SQLite — fully offline DB, no Cloudflare needed
-wrangler dev
-```
-
-> The SQLite file lives at `.wrangler/state/v3/d1/lumiere-db/db.sqlite`. You can inspect it with any SQLite browser (e.g. [DB Browser for SQLite](https://sqlitebrowser.org/)).
-
-The worker starts at `http://localhost:8787`.
-
-### Step 7 — Register Telegram Webhook
-
-Point Telegram at your tunnel URL:
-```
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://YOUR-TUNNEL-URL
-```
-
-Verify:
-```
-https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo
-```
-
-### Step 8 — Test Cron Triggers Locally
-
-`wrangler dev` does not auto-fire cron triggers. Fire them manually in a second terminal:
-
-```bash
-# Trigger the every-minute broadcast dispatcher
-curl "http://localhost:8787/__scheduled?cron=*+*+*+*+*"
-
-# Trigger the monthly subscriber report
-curl "http://localhost:8787/__scheduled?cron=0+0+1+*+*"
-```
-
-### Switching Between Local SQLite and Remote D1
-
-| Mode | Command | DB used |
+| Name | Kind | Description |
 |---|---|---|
-| Local SQLite | `wrangler dev` | `.wrangler/state/v3/d1/lumiere-db/db.sqlite` |
-| Remote Cloudflare D1 | `wrangler dev --remote` | Your live `lumiere-db` on Cloudflare |
-| Production deploy | `wrangler deploy` | Your live `lumiere-db` on Cloudflare |
+| `BOT_TOKEN` | Secret | Token from BotFather |
+| `WEBHOOK_SECRET` | Secret | Random string, `A-Z a-z 0-9 _ -` only (Telegram requirement) |
+| `ADMIN_IDS` | Variable | Comma-separated Telegram user IDs of moderators |
+| `SOURCE_ID` | Variable | Chat ID of the source channel or group (e.g. `-1001234567890`) |
 
-### Stopping Local Dev
-
-When you stop `wrangler dev` and want to restore the webhook to your Cloudflare Worker:
-```
-https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://lumiere-bot.YOUR-SUBDOMAIN.workers.dev
-```
-
----
-
-## 🗄️ Database Schema (Reference)
-
-If you need to recreate the DB from scratch, here are the tables:
-
-| Table | Purpose |
-|---|---|
-| `subscribers` | User vault — status, deliveries, premium flag, timestamps |
-| `telemetry_events` | Reactions, pulse prompts, block churn events |
-| `review_cards` | Maps pending subscribers to admin review messages |
-| `queue_state` | Singleton broadcast session state (cursor, wave stats, lock) |
-| `queue_items` | Pending messages waiting for broadcast |
-| `source_config` | Cached source channel/group metadata |
-| `broadcast_log` | Historical shipment records |
-
-Apply schema:
 ```bash
-wrangler d1 execute lumiere-db --remote --file=./schema.sql
+# generate a webhook secret
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+npx wrangler secret put BOT_TOKEN
+npx wrangler secret put WEBHOOK_SECRET
 ```
 
----
+For local development, copy `.dev.vars.example` to `.dev.vars` (git-ignored) and fill it in.
 
-## 🏗️ Architecture
+### 4. Verify, deploy, and register the webhook
 
-```
-Telegram Update (POST /)
-        │
-        ▼
-   index.js (fetch handler)
-        │
-        ├─ /internal-chain ──► broadcaster.js (relay chain wave)
-        │
-        ├─ message_reaction ──► handlers.js › handleMessageReaction
-        ├─ my_chat_member   ──► handlers.js › handleBotChatMemberUpdate
-        ├─ callback_query   ──► handlers.js › handleCallbackQuery
-        ├─ channel_post     ──► handlers.js › handleSourcePost
-        └─ message          ──► handlers.js › handleMessage / handleSourcePost
-
-Cron (* * * * *)
-        │
-        ▼
-   index.js (scheduled handler)
-        └─► broadcaster.js › executeBroadcastNow
-                └─► D1 (queue_state, queue_items, subscribers)
-                └─► telegram.js › copyOrForwardMessages (batch waves)
-                └─► /internal-chain (self-relay for large subscriber lists)
+```bash
+npm run types
+npm run typecheck
+npm test
+npm run deploy
+npm run webhook:set    # registers /webhook with secret_token
+npm run webhook:info   # verify
 ```
 
----
+Add the bot as an **admin** of your source channel (or group) so it can read and copy posts.
 
-## 📋 Admin Commands (in Telegram)
+## Admin commands
 
-Send these to your bot from your admin account:
-
-| Command | Description |
+| Command | Action |
 |---|---|
-| `/start` | Show admin control panel |
-| `/users` | Full subscriber list with stats |
+| `/start`, `/help` | Control panel and linked-source info |
+| `/status` | Pending queue and live job progress |
+| `/broadcast_now` | Freeze the queue and dispatch immediately |
+| `/cancel` | Clear the pending (not yet frozen) queue |
+| `/abort` | Halt running or queued jobs and clear retries |
+| `/insights` | Audience and engagement analytics |
+| `/userlist` | Subscriber directory and pending requests |
+| `/remove <id \| @username>` | Two-step confirmed subscriber removal |
+| `/reload` | Re-sync source channel info and admin list |
 
-The inline keyboard panel shows live queue status, subscriber counts, and broadcast controls.
+## Free-tier design notes
 
----
+| Constraint | How Lumiere stays within it |
+|---|---|
+| 50 subrequests per invocation | Waves dynamically cap `copyMessages` calls (`<= 45 - overhead`); D1 writes are batched into one call per wave |
+| 6 simultaneous connections | Worker pool of 5 |
+| D1: 100k rows written/day | Activity writes are debounced to 1 per user per 5 minutes; telemetry is pruned monthly |
+| 10 ms CPU per invocation | Webhook work is I/O-bound; analytics run as single SQL batches |
+| No idle cron burn | One monthly cron; broadcast timing uses Durable Object alarms |
 
-## 🔧 Tuning (`config.js`)
+## Security
 
-| Constant | Default | Description |
-|---|---|---|
-| `BASE_WINDOW_MS` | 5 min | Initial collection window before broadcast |
-| `DRIFT_STEP_MS` | 5 min | Extension per new file received |
-| `MAX_DRIFTS` | 3 | Max extensions (5m + 3×5m = 20m ceiling) |
-| `USER_CONCURRENCY` | 20 | Parallel subscribers per dispatch batch |
-| `PULSE_DELIVERY_STEP` | 25 | Send micro-pulse check-in every N deliveries |
-| `MAX_PULSES_PER_WAVE` | 3 | Hard cap to protect 50-subrequest limit |
-| `MAX_SUBREQUEST_BUDGET_PER_WAVE` | 30 | Subrequests per wave (CF free tier: 50 total) |
+- **Authenticated webhook:** every request must carry `X-Telegram-Bot-Api-Secret-Token`, verified in constant time (SHA-256 digests plus `timingSafeEqual`) **before** the body is parsed.
+- **Fail-closed & retry-safe:** returns `500` if `WEBHOOK_SECRET` is unset, `403` on secret mismatch, `400` on malformed JSON, and `500` on transient processing errors so Telegram retries.
+- **Server-side authorization:** admin commands and admin callbacks are checked against `ADMIN_IDS` on every call; group-source posts are restricted to `ADMIN_IDS` or anonymous group admins.
+- **Request abuse protection:** `REJECTED` users are blocked from re-tapping stale request buttons, and repeat requests enforce a cooldown.
+- **Parameterised SQL:** all D1 queries use `.bind()` and DO SQLite uses positional parameters.
+- **Output escaping:** user-controlled names and handles are HTML-escaped before being sent to Telegram.
+- **Minimal health endpoint:** `GET /health` returns only the service name and version.
+- **Secrets stay out of the repo:** `.dev.vars` is git-ignored and credentials are never logged.
+
+## Backups and restore
+
+The monthly cron sends an `.sql` dump (subscribers, source config, review cards, broadcast log) to every admin. To restore:
+
+```bash
+npx wrangler d1 execute lumiere-db --remote --file=./lumiere-backup-YYYY-MM.sql
+```
+
+> ⚠️ Backups contain subscriber IDs, names and usernames. Store them securely and handle them in line with the privacy laws that apply to you.
+
+## Roadmap
+
+- [x] Return non-2xx on transient webhook failures so Telegram retries
+- [x] Idempotency guard to prevent duplicate delivery if a wave commit fails
+- [x] Cool-down on repeated access requests and block rejected re-taps
+- [x] Restrict group-source enqueueing to admin senders
+- [x] Unit tests for chunker, webhook auth, IST windows, and SQL backup builder
+- [ ] Integration tests with `@cloudflare/vitest-plugin`
+- [ ] Encrypted backups
+
+## License
+
+[MIT](LICENSE)

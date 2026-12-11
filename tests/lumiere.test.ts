@@ -1,0 +1,172 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
+import worker from '../src/index';
+import { buildAlbumAwareChunks } from '../src/do/chunker';
+import { VERSION, escapeHtml, getPreviousMonthWindowIST, timingSafeStringEqual } from '../src/config';
+import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
+import type { Env } from '../src/env';
+
+// Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
+const subtle = globalThis.crypto.subtle as SubtleCrypto & {
+  timingSafeEqual?: (a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView) => boolean;
+};
+if (typeof subtle.timingSafeEqual !== 'function') {
+  subtle.timingSafeEqual = (a, b) => {
+    const viewA = ArrayBuffer.isView(a) ? new Uint8Array(a.buffer, a.byteOffset, a.byteLength) : new Uint8Array(a);
+    const viewB = ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b);
+    return nodeTimingSafeEqual(viewA, viewB);
+  };
+}
+
+describe('buildAlbumAwareChunks', () => {
+  it('returns empty array for empty input', () => {
+    assert.deepEqual(buildAlbumAwareChunks([]), []);
+  });
+
+  it('sorts and deduplicates message IDs', () => {
+    const chunks = buildAlbumAwareChunks([
+      { messageId: 12, mediaGroupId: null },
+      { messageId: 10, mediaGroupId: null },
+      { messageId: 12, mediaGroupId: null },
+      { messageId: 11, mediaGroupId: null },
+    ]);
+    assert.deepEqual(chunks, [[10, 11, 12]]);
+  });
+
+  it('never splits a media album across chunk boundaries', () => {
+    const items = [
+      { messageId: 1, mediaGroupId: null },
+      { messageId: 2, mediaGroupId: null },
+      { messageId: 3, mediaGroupId: 'album_a' },
+      { messageId: 4, mediaGroupId: 'album_a' },
+      { messageId: 5, mediaGroupId: 'album_a' },
+    ];
+    const chunks = buildAlbumAwareChunks(items, 4);
+    assert.deepEqual(chunks, [
+      [1, 2],
+      [3, 4, 5],
+    ]);
+  });
+
+  it('splits single oversized album cleanly at maxChunkSize', () => {
+    const items = [
+      { messageId: 1, mediaGroupId: 'big' },
+      { messageId: 2, mediaGroupId: 'big' },
+      { messageId: 3, mediaGroupId: 'big' },
+      { messageId: 4, mediaGroupId: 'big' },
+      { messageId: 5, mediaGroupId: 'big' },
+    ];
+    const chunks = buildAlbumAwareChunks(items, 2);
+    assert.deepEqual(chunks, [[1, 2], [3, 4], [5]]);
+  });
+});
+
+describe('config helpers', () => {
+  it('computes previous IST month including January rollover', () => {
+    const janIstMs = Date.UTC(2026, 0, 1, 4, 30, 0);
+    const win = getPreviousMonthWindowIST(janIstMs);
+    assert.equal(win.label, 'Dec 2025');
+    assert.equal(win.fileSlug, '2025-12');
+    assert.equal(win.endMs - win.startMs, 31 * 24 * 60 * 60 * 1000);
+  });
+
+  it('performs constant-time secret comparison safely', async () => {
+    assert.equal(await timingSafeStringEqual('secret_123', 'secret_123'), true);
+    assert.equal(await timingSafeStringEqual('secret_123', 'secret_124'), false);
+    assert.equal(await timingSafeStringEqual('short', 'much_longer_secret'), false);
+    assert.equal(await timingSafeStringEqual('', ''), false);
+  });
+
+  it('escapes HTML entities', () => {
+    assert.equal(escapeHtml('<script>a & b</script>'), '&lt;script&gt;a &amp; b&lt;/script&gt;');
+  });
+});
+
+describe('monthlyReport SQL backup builder', () => {
+  it('escapes SQLite literals safely', () => {
+    assert.equal(toSqlLiteral(null), 'NULL');
+    assert.equal(toSqlLiteral(Number.NaN), 'NULL');
+    assert.equal(toSqlLiteral(true), '1');
+    assert.equal(toSqlLiteral("O'Reilly\0"), "'O''Reilly'");
+  });
+
+  it('generates D1-compatible SQL without BEGIN/COMMIT transactions', () => {
+    const sql = buildD1BackupSql(
+      {
+        subscribers: [{ id: 101, first_name: "Ana's", status: 'APPROVED', is_premium: 1 }],
+        sourceConfig: [{ id: 1, source_id: '-100123', source_title: 'Main', source_type: 'channel', synced_at: 1000 }],
+        reviewCards: [],
+        broadcastLog: [],
+      },
+      'Nov 2026',
+      Date.UTC(2026, 11, 1, 4, 30, 0)
+    );
+    assert.equal(/^\s*BEGIN\b/im.test(sql), false);
+    assert.equal(/^\s*COMMIT\b/im.test(sql), false);
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS subscribers'));
+    assert.ok(sql.includes('INSERT OR REPLACE INTO subscribers'));
+    assert.ok(sql.includes("'Ana''s'"));
+  });
+});
+
+describe('Worker entrypoint HTTP & auth boundaries', () => {
+  const dummyCtx = {
+    waitUntil() {},
+    passThroughOnException() {},
+  } as unknown as ExecutionContext;
+
+  const baseEnv = {
+    BOT_TOKEN: 'test-token',
+    WEBHOOK_SECRET: 'super_secret_token_123',
+    ADMIN_IDS: '1001',
+    SOURCE_ID: '-100999',
+  } as unknown as Env;
+
+  it('returns minimal health response without secrets', async () => {
+    const res = await worker.fetch(new Request('https://example.com/health'), baseEnv, dummyCtx);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, service: 'lumiere', version: VERSION });
+  });
+
+  it('fails closed with 500 when WEBHOOK_SECRET is missing', async () => {
+    const noSecretEnv = { ...baseEnv, WEBHOOK_SECRET: '' } as unknown as Env;
+    const res = await worker.fetch(
+      new Request('https://example.com/webhook', { method: 'POST', body: '{}' }),
+      noSecretEnv,
+      dummyCtx
+    );
+    assert.equal(res.status, 500);
+  });
+
+  it('rejects invalid secret token with 403 before reading body', async () => {
+    const res = await worker.fetch(
+      new Request('https://example.com/webhook', {
+        method: 'POST',
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': 'wrong' },
+        body: 'not-even-json',
+      }),
+      baseEnv,
+      dummyCtx
+    );
+    assert.equal(res.status, 403);
+  });
+
+  it('returns 400 on malformed JSON after valid auth', async () => {
+    const res = await worker.fetch(
+      new Request('https://example.com/webhook', {
+        method: 'POST',
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': 'super_secret_token_123' },
+        body: '{bad-json',
+      }),
+      baseEnv,
+      dummyCtx
+    );
+    assert.equal(res.status, 400);
+  });
+
+  it('returns 404 on unknown routes', async () => {
+    const res = await worker.fetch(new Request('https://example.com/unknown'), baseEnv, dummyCtx);
+    assert.equal(res.status, 404);
+  });
+});

@@ -1,0 +1,55 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lumiere",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-12",
+  "upload_source_maps": true,
+  // Preserve Dashboard-managed plaintext variables (ADMIN_IDS, SOURCE_ID) on wrangler deploy
+  "keep_vars": true,
+  // Full production observability: Workers Logs + Traces
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  // Cloudflare D1 Database (System of Record + Free 7-day Time Travel)
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lumiere-db",
+      "database_id": "ea4cccd9-a5bb-494d-99be-88355b29535c",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // SQLite-backed Durable Object (Queue, Album Chunker, Immutable Jobs, Alarms)
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BROADCASTER",
+        "class_name": "BroadcastCoordinator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BroadcastCoordinator"
+      ]
+    }
+  ],
+  // Monthly executive report + 90d telemetry cleanup + restorable .sql backup
+  // Fires on the 1st of every month at 04:30 UTC (10:00 AM IST).
+  // Broadcast dispatch runs on exact-millisecond Durable Object Alarms (zero idle cron!).
+  "triggers": {
+    "crons": [
+      "30 4 1 * *"
+    ]
+  }
+}

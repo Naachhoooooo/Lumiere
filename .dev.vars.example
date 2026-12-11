@@ -1,0 +1,21 @@
+# ============================================================================
+# LUMIERE V12.1 — LOCAL DEVELOPMENT & WEBHOOK SCRIPT ENVIRONMENT TEMPLATE
+# ============================================================================
+# Copy this file to `.dev.vars` (git-ignored) and fill in your real values.
+# Never commit `.dev.vars` or paste real tokens into `wrangler.jsonc`.
+
+# Telegram Bot API token from @BotFather
+BOT_TOKEN=1234567890:AAExampleBotTokenReplaceMe
+
+# Random secret for X-Telegram-Bot-Api-Secret-Token (A-Z, a-z, 0-9, _, - only)
+# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+WEBHOOK_SECRET=replace_with_64_char_hex_secret
+
+# Comma-separated Telegram numeric user IDs of moderators
+ADMIN_IDS=123456789
+
+# Source Telegram channel/supergroup/group chat ID (starts with -100 for channels/supergroups)
+SOURCE_ID=-1001234567890
+
+# Deployed Worker base URL (used ONLY by `npm run webhook:set`)
+WORKER_URL=https://lumiere.<your-subdomain>.workers.dev

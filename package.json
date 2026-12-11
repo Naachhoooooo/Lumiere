@@ -1,0 +1,24 @@
+{
+  "name": "lumiere-bot",
+  "version": "12.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Production serverless Telegram media distribution node for Cloudflare Workers Free Tier (D1 + SQLite Durable Object).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "types": "wrangler types",
+    "test": "node scripts/run-tests.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply lumiere-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply lumiere-db --remote",
+    "deploy": "npm run typecheck && wrangler deploy",
+    "deploy:full": "npm run typecheck && npm run db:migrate:remote && wrangler deploy",
+    "webhook:set": "node scripts/setup-webhook.mjs set",
+    "webhook:info": "node scripts/setup-webhook.mjs info",
+    "webhook:delete": "node scripts/setup-webhook.mjs delete"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "wrangler": "^4.173.1"
+  }
+}

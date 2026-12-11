@@ -5,13 +5,24 @@
 const CURRENT_DO_SCHEMA_VERSION = 2;
 
 /**
- * Runs DDL only once per Durable Object lifecycle using PRAGMA user_version.
+ * Runs DDL only once per schema version using a metadata table + sqlite_master
+ * read check (Cloudflare DO SQLite forbids `PRAGMA user_version` with SQLITE_AUTH).
  * Subsequent cold starts perform ZERO writes, protecting Free Tier write quotas.
  */
 export function ensureDoSchema(sql: SqlStorage): void {
-  const versionRow = sql.exec<{ user_version: number }>('PRAGMA user_version').one();
-  if (Number(versionRow.user_version) >= CURRENT_DO_SCHEMA_VERSION) {
-    return;
+  const metaTable = sql
+    .exec<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'do_schema_meta'"
+    )
+    .toArray()[0];
+
+  if (metaTable) {
+    const versionRow = sql
+      .exec<{ version: number }>('SELECT version FROM do_schema_meta WHERE id = 1')
+      .toArray()[0];
+    if (versionRow && Number(versionRow.version) >= CURRENT_DO_SCHEMA_VERSION) {
+      return;
+    }
   }
 
   sql.exec(`
@@ -74,6 +85,11 @@ export function ensureDoSchema(sql: SqlStorage): void {
       created_at INTEGER NOT NULL
     );
 
-    PRAGMA user_version = ${CURRENT_DO_SCHEMA_VERSION};
+    CREATE TABLE IF NOT EXISTS do_schema_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      version INTEGER NOT NULL
+    );
+
+    INSERT OR REPLACE INTO do_schema_meta (id, version) VALUES (1, ${CURRENT_DO_SCHEMA_VERSION});
   `);
 }

@@ -7,11 +7,17 @@ import {
   escapeHtml,
   formatDisplayName,
   formatRemainingTime,
+  formatTimeAgo,
   getFormattedIST,
 } from '../config';
 import { getCreds, type Env } from '../env';
 import type { InlineKeyboardMarkup } from '../types/telegram';
-import type { SubscriberRecord } from '../db/repository';
+import type {
+  InsightsData,
+  SourceInfo,
+  SubscriberRecord,
+  UserDirectorySummary,
+} from '../db/repository';
 import { TelegramAPI } from './client';
 
 export interface PanelMessageRef {
@@ -75,6 +81,119 @@ export async function broadcastToAdmins(
   return sentRefs;
 }
 
+export function buildProgressBar(completed: number, total: number, width = 10): string {
+  if (total <= 0) return '░'.repeat(width) + ' 0%';
+  const ratio = Math.min(1, Math.max(0, completed / total));
+  const filled = Math.round(ratio * width);
+  const pct = Math.round(ratio * 100);
+  return `${'█'.repeat(filled)}${'░'.repeat(width - filled)} ${pct}%`;
+}
+
+// ----------------------------------------------------------------------------
+// Moderator Control Panel (/start, /help) & Overview Cards
+// ----------------------------------------------------------------------------
+
+export function buildAdminControlPanelText(sourceInfo: SourceInfo): string {
+  return (
+    `🎬 <b>Lumiere Moderator Console</b>\n\n` +
+    `<b>Broadcast Queue</b>\n` +
+    `• <code>/status</code> — Queue &amp; live delivery progress\n` +
+    `• <code>/broadcast_now</code> — Freeze &amp; dispatch immediately\n` +
+    `• <code>/cancel</code> — Clear pending collection queue\n` +
+    `• <code>/abort</code> — Halt active or queued job\n\n` +
+    `<b>Vault &amp; Analytics</b>\n` +
+    `• <code>/userlist</code> — Subscriber directory &amp; pending queue\n` +
+    `• <code>/insights</code> — Reach, engagement &amp; reactions\n` +
+    `• <code>/remove &lt;id | @user&gt;</code> — 2-step subscriber removal\n` +
+    `• <code>/reload</code> — Sync source info &amp; moderators\n\n` +
+    `💡 <i>Tip: Forward or upload media directly to this chat to start a broadcast queue anytime.</i>\n\n` +
+    `📡 <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
+    `🆔 <b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
+  );
+}
+
+export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: '📊 Status', callback_data: 'panel_status' },
+        { text: '📈 Insights', callback_data: 'panel_insights' },
+      ],
+      [
+        { text: '👥 Directory', callback_data: 'panel_users' },
+        { text: '🔄 Reload', callback_data: 'panel_reload' },
+      ],
+    ],
+  };
+}
+
+export function buildInsightsText(data: InsightsData): string {
+  const total = Object.values(data.statusCounts).reduce((a, b) => a + b, 0);
+  const approvedCount = data.statusCounts['APPROVED'] || 0;
+  const blockedCount = data.statusCounts['BLOCKED'] || 0;
+  const pendingCount = data.statusCounts['PENDING'] || 0;
+  const approvedBase = approvedCount || 1;
+
+  const reachablePct30 = ((data.reachable30d / approvedBase) * 100).toFixed(1);
+  const engagedPct30 = ((data.engaged30d / approvedBase) * 100).toFixed(1);
+  const premiumPct = ((data.premiumCount / approvedBase) * 100).toFixed(1);
+
+  const lastBroadcastText = data.lastBroadcast
+    ? `• <b>Last Drop:</b> ${formatTimeAgo(data.lastBroadcast.completedAt)}\n` +
+      `• <b>Result:</b> <code>${data.lastBroadcast.deliveredCount}</code> delivered · <code>${data.lastBroadcast.failedCount}</code> failed`
+    : `• <b>Last Drop:</b> <i>None yet</i>`;
+
+  return (
+    `📊 <b>Lumiere Insights</b>\n\n` +
+    `<b>Audience Health</b>\n` +
+    `• 👥 <b>Registered:</b> <code>${total}</code>\n` +
+    `• ✅ <b>Active:</b> <code>${approvedCount}</code>\n` +
+    `• ⏳ <b>Pending:</b> <code>${pendingCount}</code>\n` +
+    `• 🚫 <b>Blocked:</b> <code>${blockedCount}</code>\n\n` +
+    `<b>Reach &amp; Engagement</b>\n` +
+    `• 📬 <b>30d Reach:</b> <code>${data.reachable30d}/${approvedCount}</code> (${reachablePct30}%)\n` +
+    `• 💬 <b>30d Engaged:</b> <code>${data.engaged30d}/${approvedCount}</code> (${engagedPct30}%)\n` +
+    `• ⚡ <b>7d Engaged:</b> <code>${data.engaged7d}</code> users\n` +
+    `• ❤️ <b>Reactions (7d / 30d):</b> <code>${data.reactions7d} / ${data.reactions30d}</code>\n` +
+    `• 🔄 <b>7d Churn / Rejoin:</b> <code>${data.churns7d}</code> blocked · <code>${data.rejoins7d}</code> rejoined\n` +
+    `• 📦 <b>Lifetime Sent:</b> <code>${data.totalDeliveries.toLocaleString()}</code> (${data.totalInteractions.toLocaleString()} interactions)\n` +
+    `• ⭐️ <b>Telegram Premium:</b> <code>${data.premiumCount}</code> (${premiumPct}%)\n\n` +
+    `<b>Latest Broadcast</b>\n` +
+    lastBroadcastText
+  );
+}
+
+export function buildUserListText(dir: UserDirectorySummary): string {
+  let text =
+    `👥 <b>Subscriber Directory</b>\n\n` +
+    `• <b>Total Registered:</b> <code>${dir.total}</code>\n` +
+    `• ✅ <b>Active:</b> <code>${dir.approved}</code>\n` +
+    `• ⏳ <b>Pending:</b> <code>${dir.pending}</code>\n` +
+    `• ❌ <b>Rejected:</b> <code>${dir.rejected}</code>\n` +
+    `• 🚫 <b>Blocked:</b> <code>${dir.blocked}</code>`;
+
+  if (dir.pendingPreview.length > 0) {
+    text +=
+      `\n\n⏳ <b>Pending Requests</b>\n` +
+      dir.pendingPreview
+        .map((u) => {
+          const fullName = formatDisplayName(u.firstName, u.lastName);
+          return `• <code>${u.id}</code> — ${escapeHtml(fullName)} (${escapeHtml(u.username || 'N/A')})`;
+        })
+        .join('\n');
+
+    if (dir.pending > dir.pendingPreview.length) {
+      text += `\n<i>…and ${dir.pending - dir.pendingPreview.length} more pending</i>`;
+    }
+  }
+
+  return text;
+}
+
+// ----------------------------------------------------------------------------
+// Queue Control Panel & Live Job Progress Cards
+// ----------------------------------------------------------------------------
+
 export function getQueueControlKeyboard(): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
@@ -88,31 +207,52 @@ export function getQueueControlKeyboard(): InlineKeyboardMarkup {
   };
 }
 
+export function getLiveJobControlKeyboard(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: '🔄 Refresh Progress', callback_data: 'job_refresh' },
+        { text: '🛑 Abort Job', callback_data: 'job_abort' },
+      ],
+    ],
+  };
+}
+
 export function buildQueuePanelText(snapshot: QueueStatusSnapshot): string {
   const timeRem = formatRemainingTime(snapshot.expiresAt);
   const totalWindowMins = 5 + snapshot.driftCount * 5;
+  const isDirectForward = snapshot.sourceTitle.startsWith('Direct Forward');
+  const sourceBadge = isDirectForward ? '📤' : '📡';
+  const footerNote = isDirectForward
+    ? 'Forward or send more files here to add to this batch, or tap <b>Dispatch Now</b>.'
+    : 'Additional posts and albums in the source channel will batch into this window automatically.';
+
   return (
-    `<b>Broadcast Queue Active</b>\n\n` +
-    `• <b>Source:</b> ${escapeHtml(snapshot.sourceTitle)}\n` +
-    `• <b>Queued Items:</b> ${snapshot.itemCount}\n` +
-    `• <b>Time Remaining:</b> ${timeRem} (Window ${totalWindowMins}m / 20m Max)\n` +
-    `• <b>Extensions Used:</b> ${snapshot.driftCount} / ${snapshot.maxDrifts}\n\n` +
-    `Additional posts and albums sent in the source channel will batch into this window automatically.`
+    `⏳ <b>Broadcast Queue Active</b>\n\n` +
+    `• ${sourceBadge} <b>Origin:</b> <code>${escapeHtml(snapshot.sourceTitle)}</code>\n` +
+    `• 📦 <b>Queued Items:</b> <code>${snapshot.itemCount}</code>\n` +
+    `• 🕒 <b>Dispatch In:</b> <code>${timeRem}</code> (${totalWindowMins}m / 20m max)\n` +
+    `• ➕ <b>Extensions:</b> <code>${snapshot.driftCount} / ${snapshot.maxDrifts}</code>\n\n` +
+    footerNote
   );
 }
 
 export function buildActiveJobText(job: ActiveJobSnapshot): string {
   const elapsedSec = job.startedAt > 0 ? ((Date.now() - job.startedAt) / 1000).toFixed(0) : '0';
+  const expectedDeliveries = job.totalItems * job.totalSubscribers;
+  const processedDeliveries = job.sentCount + job.failedCount;
+  const bar = buildProgressBar(processedDeliveries, expectedDeliveries);
+  const statusBadge = job.status === 'QUEUED' ? '🕒 Queued' : '🚀 Dispatching';
+
   return (
-    `<b>Live Broadcast In Progress</b> (Job #${job.id})\n\n` +
-    `• <b>Source:</b> ${escapeHtml(job.sourceTitle)}\n` +
-    `• <b>Batch Size:</b> ${job.totalItems} item(s)\n` +
-    `• <b>Target Subscribers:</b> ${job.totalSubscribers}\n` +
-    `• <b>Delivered:</b> ${job.sentCount} | <b>Failed:</b> ${job.failedCount} | <b>Blocked:</b> ${job.blockedCount}\n` +
-    `• <b>Retry Queue:</b> ${job.retryPending} user(s)\n` +
-    `• <b>Queued Behind:</b> ${job.queuedJobsCount} job(s)\n` +
-    `• <b>Elapsed:</b> ${elapsedSec}s\n\n` +
-    `Send <code>/abort</code> to halt the active broadcast job.`
+    `${statusBadge} <b>Broadcast Job #${job.id}</b>\n\n` +
+    `<code>[${bar}]</code>\n\n` +
+    `• 📡 <b>Origin:</b> <code>${escapeHtml(job.sourceTitle)}</code>\n` +
+    `• 📦 <b>Batch Size:</b> <code>${job.totalItems}</code> item(s)\n` +
+    `• 👥 <b>Subscribers:</b> <code>${job.totalSubscribers}</code>\n` +
+    `• ✅ <b>Sent:</b> <code>${job.sentCount}</code> · ⚠️ <b>Failed:</b> <code>${job.failedCount}</code> · 🚫 <b>Blocked:</b> <code>${job.blockedCount}</code>\n` +
+    `• 🔁 <b>Retries:</b> <code>${job.retryPending}</code> · 🗂 <b>Queued Behind:</b> <code>${job.queuedJobsCount}</code>\n` +
+    `• ⏱ <b>Elapsed:</b> <code>${elapsedSec}s</code>`
   );
 }
 
@@ -140,16 +280,20 @@ export async function syncQueuePanelsAcrossAdmins(
   }
 }
 
+// ----------------------------------------------------------------------------
+// Subscriber Moderation & /remove Cards
+// ----------------------------------------------------------------------------
+
 export function buildProcessedSubscriberCardText(user: SubscriberRecord): string {
   const fullName = formatDisplayName(user.firstName, user.lastName);
   const requestedDisplay = user.requestedAt ? getFormattedIST(new Date(user.requestedAt)) : '—';
   const title = user.status === 'APPROVED' ? '✅ Subscriber Approved' : '❌ Subscriber Declined';
   return (
     `<b>${title}</b>\n\n` +
-    `• <b>Telegram ID:</b> <code>${user.id}</code>\n` +
-    `• <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
-    `• <b>Username:</b> <code>${escapeHtml(user.username || 'N/A')}</code>\n` +
-    `• <b>Date:</b> <code>${requestedDisplay}</code>`
+    `• 🆔 <b>Telegram ID:</b> <code>${user.id}</code>\n` +
+    `• 👤 <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
+    `• 🔖 <b>Username:</b> <code>${escapeHtml(user.username || 'N/A')}</code>\n` +
+    `• 📅 <b>Date:</b> <code>${requestedDisplay}</code>`
   );
 }
 
@@ -160,10 +304,6 @@ export function buildProcessedSubscriberCardKeyboard(user: SubscriberRecord): In
     inline_keyboard: [[{ text: `${statusIcon} ${statusLabel}`, callback_data: `adm_info_${user.id}` }]],
   };
 }
-
-// ----------------------------------------------------------------------------
-// /remove Confirmation, Receipt & Multi-Match Picker UI
-// ----------------------------------------------------------------------------
 
 export function buildRemoveConfirmText(user: SubscriberRecord): string {
   const fullName = formatDisplayName(user.firstName, user.lastName);
@@ -181,9 +321,6 @@ export function buildRemoveConfirmText(user: SubscriberRecord): string {
   );
 }
 
-/**
- * Vertical Confirm / Cancel keyboard for /remove confirmation card.
- */
 export function buildRemoveConfirmKeyboard(userId: number): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
@@ -225,9 +362,6 @@ export function buildRemoveMultiMatchText(
   );
 }
 
-/**
- * Clean vertical Telegram ID picker buttons + Cancel button.
- */
 export function buildRemoveMultiMatchKeyboard(
   matches: SubscriberRecord[]
 ): InlineKeyboardMarkup {

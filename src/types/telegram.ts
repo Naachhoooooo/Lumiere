@@ -35,6 +35,10 @@ export interface TgMessage {
   chat: TgChat;
   date?: number;
   media_group_id?: string;
+  forward_origin?: unknown;
+  forward_date?: number;
+  forward_from?: TgUser;
+  forward_from_chat?: TgChat;
   text?: string;
   caption?: string;
   photo?: unknown[];

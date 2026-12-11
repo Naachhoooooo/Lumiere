@@ -14,6 +14,7 @@ import {
 } from '../src/config';
 import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
+import { buildProgressBar } from '../src/telegram/ui';
 import type { Env } from '../src/env';
 
 // Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
@@ -264,5 +265,64 @@ describe('Group source authorization', () => {
       },
     });
     assert.deepEqual(enqueued, [56]);
+  });
+});
+
+describe('Admin direct-forward broadcast & UI helpers', () => {
+  const dummyCtx = {
+    waitUntil() {},
+    passThroughOnException() {},
+  } as unknown as ExecutionContext;
+
+  it('enqueues forwarded or media messages sent by an admin in private DM', async () => {
+    const calls: Array<{ sourceId: string; title: string; msgId: number }> = [];
+    const env = {
+      BOT_TOKEN: '',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      BROADCASTER: {
+        idFromName: () => 'global',
+        get: () => ({
+          async enqueuePost(sourceId: string, title: string, msgId: number) {
+            calls.push({ sourceId, title, msgId });
+            return { duplicate: false, firstMessage: true, itemCount: 1 };
+          },
+        }),
+      },
+    } as unknown as Env;
+
+    // Forwarded text/file in admin DM -> enqueues
+    await routeTelegramUpdate(env, dummyCtx, {
+      update_id: 10,
+      message: {
+        message_id: 77,
+        from: { id: 1001, first_name: 'Nachoo' },
+        chat: { id: 1001, type: 'private' },
+        forward_date: 1797020000,
+        document: { file_id: 'doc_1', file_name: 'movie.mkv' },
+      },
+    });
+
+    // Plain non-forwarded admin chat -> does NOT enqueue
+    await routeTelegramUpdate(env, dummyCtx, {
+      update_id: 11,
+      message: {
+        message_id: 78,
+        from: { id: 1001, first_name: 'Nachoo' },
+        chat: { id: 1001, type: 'private' },
+        text: 'random note',
+      },
+    });
+
+    assert.deepEqual(calls, [
+      { sourceId: '1001', title: 'Direct Forward · Nachoo', msgId: 77 },
+    ]);
+  });
+
+  it('renders bounded Unicode progress bars', () => {
+    assert.equal(buildProgressBar(0, 0), '░░░░░░░░░░ 0%');
+    assert.equal(buildProgressBar(5, 10), '█████░░░░░ 50%');
+    assert.equal(buildProgressBar(15, 10), '██████████ 100%');
   });
 });

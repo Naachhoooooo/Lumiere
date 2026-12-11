@@ -19,7 +19,7 @@ Post once in a source channel. Lumiere batches it, waits for stragglers, and del
 
 ## Overview
 
-Lumiere is a private content-distribution node. A moderator posts media to a **source channel or group**; Lumiere collects posts into a short batching window, freezes them into an immutable job, and copies them to every **approved** subscriber using Telegram's bulk `copyMessages` API.
+Lumiere is a private content-distribution node. A moderator posts media to a **source channel or group** (or forwards/uploads files directly to the bot in DM); Lumiere collects posts into a short batching window, freezes them into an immutable job, and copies them to every **approved** subscriber using Telegram's bulk `copyMessages` API.
 
 It is built for the Cloudflare Workers **free plan**: zero runtime dependencies, no polling loop, and no idle cron. Dispatch is driven by exact-time Durable Object alarms.
 
@@ -28,6 +28,7 @@ It is built for the Cloudflare Workers **free plan**: zero runtime dependencies,
 | | |
 |---|---|
 | **Smart batching window** | A 5-minute collection window auto-extends as new posts arrive, up to a 20-minute hard ceiling. Admins can also extend it manually or dispatch immediately. |
+| **Direct-forward broadcasts** | Admins can forward or upload media directly to the bot in private chat to open a broadcast queue without posting to the source channel first. |
 | **Album-aware chunking** | Messages are split into chunks of up to 100 IDs per `copyMessages` call, and media albums (`media_group_id`) are never split across chunks. |
 | **Immutable job snapshots** | Posts that arrive mid-broadcast open a fresh window instead of altering a running job. |
 | **Idempotent wave commits** | Wave cursor advancement, retry checkpoints, and pending D1 stats commit atomically in DO SQLite before flushing to D1, preventing duplicate deliveries on alarm retries. |

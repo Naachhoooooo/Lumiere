@@ -2,6 +2,7 @@
 // LUMIERE V12.1 — TELEGRAM UPDATE ROUTER
 // ============================================================================
 
+import { formatDisplayName } from '../config';
 import { getCreds, type Env } from '../env';
 import type { TgMessage, TgUpdate } from '../types/telegram';
 import { Repository } from '../db/repository';
@@ -52,6 +53,28 @@ function isBroadcastablePost(msg: TgMessage | undefined): boolean {
   );
 }
 
+function isDirectBroadcastCandidate(msg: TgMessage): boolean {
+  if (!isBroadcastablePost(msg)) return false;
+  if (msg.text?.trim().startsWith('/')) return false;
+
+  const isForwarded = Boolean(
+    msg.forward_origin || msg.forward_date || msg.forward_from || msg.forward_from_chat
+  );
+  const hasMedia = Boolean(
+    msg.photo ||
+      msg.document ||
+      msg.video ||
+      msg.audio ||
+      msg.animation ||
+      msg.voice ||
+      msg.video_note ||
+      msg.sticker ||
+      msg.poll
+  );
+
+  return isForwarded || hasMedia;
+}
+
 function isAuthorizedGroupSourceSender(msg: TgMessage, adminIds: number[]): boolean {
   if (msg.chat.type !== 'group' && msg.chat.type !== 'supergroup') {
     return true;
@@ -76,13 +99,23 @@ async function handleSourcePost(env: Env, post: TgMessage, fromMessageUpdate: bo
   }
 
   const sourceInfo = await Repository.ensureSourceSynced(env, post.chat, false);
-
   const stub = getBroadcasterStub(env);
   await stub.enqueuePost(
     String(post.chat.id),
     sourceInfo.sourceTitle,
     Number(post.message_id),
     post.media_group_id ? String(post.media_group_id) : null
+  );
+}
+
+async function handleAdminDirectForward(env: Env, msg: TgMessage): Promise<void> {
+  const senderName = formatDisplayName(msg.from?.first_name, msg.from?.last_name, 'Admin');
+  const stub = getBroadcasterStub(env);
+  await stub.enqueuePost(
+    String(msg.chat.id),
+    `Direct Forward · ${senderName}`,
+    Number(msg.message_id),
+    msg.media_group_id ? String(msg.media_group_id) : null
   );
 }
 
@@ -130,7 +163,11 @@ export async function routeTelegramUpdate(
 
     const chatId = Number(update.message.chat.id);
     if (ADMIN_IDS.includes(chatId)) {
-      await handleAdminMessage(env, chatId, (update.message.text || '').trim());
+      if (isDirectBroadcastCandidate(update.message)) {
+        await handleAdminDirectForward(env, update.message);
+      } else {
+        await handleAdminMessage(env, chatId, (update.message.text || '').trim());
+      }
     } else {
       await handleRegularUserMessage(env, ctx, update.message);
     }

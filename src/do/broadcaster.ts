@@ -210,58 +210,60 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   private freezeQueueIntoJobSync(): { jobId: number; itemCount: number } | null {
-    return this.ctx.storage.transactionSync(() => {
-      const meta = this.readQueueMeta();
-      if (!meta.source_id) {
-        this.resetQueueMetaSync();
-        return null;
-      }
+    return this.ctx.storage.transactionSync(() => this.freezeQueueIntoJobInternal());
+  }
 
-      const rows = this.sql
-        .exec<{ message_id: number; media_group_id: string | null }>(
-          'SELECT message_id, media_group_id FROM pending_items WHERE source_id = ? ORDER BY message_id ASC',
-          meta.source_id
-        )
-        .toArray();
-
-      if (rows.length === 0) {
-        this.resetQueueMetaSync();
-        return null;
-      }
-
-      const chunks = buildAlbumAwareChunks(
-        rows.map((r) => ({
-          messageId: Number(r.message_id),
-          mediaGroupId: r.media_group_id ? String(r.media_group_id) : null,
-        })),
-        CONFIG.MAX_MESSAGES_PER_COPY_CALL
-      );
-
-      const maxMsgId = Number(rows[rows.length - 1]!.message_id);
-      const now = Date.now();
-
-      this.sql.exec(
-        `INSERT INTO broadcast_jobs
-           (source_id, source_title, chunks_json, total_items, status, panel_messages_json, created_at)
-         VALUES (?, ?, ?, ?, 'QUEUED', ?, ?)`,
-        meta.source_id,
-        meta.source_title || 'Source',
-        JSON.stringify(chunks),
-        rows.length,
-        meta.panel_messages_json || '[]',
-        now
-      );
-
-      const inserted = this.sql.exec<{ id: number }>('SELECT last_insert_rowid() AS id').one();
-      this.sql.exec(
-        'DELETE FROM pending_items WHERE source_id = ? AND message_id <= ?',
-        meta.source_id,
-        maxMsgId
-      );
-
+  private freezeQueueIntoJobInternal(): { jobId: number; itemCount: number } | null {
+    const meta = this.readQueueMeta();
+    if (!meta.source_id) {
       this.resetQueueMetaSync();
-      return { jobId: Number(inserted.id), itemCount: rows.length };
-    });
+      return null;
+    }
+
+    const rows = this.sql
+      .exec<{ message_id: number; media_group_id: string | null }>(
+        'SELECT message_id, media_group_id FROM pending_items WHERE source_id = ? ORDER BY message_id ASC',
+        meta.source_id
+      )
+      .toArray();
+
+    if (rows.length === 0) {
+      this.resetQueueMetaSync();
+      return null;
+    }
+
+    const chunks = buildAlbumAwareChunks(
+      rows.map((r) => ({
+        messageId: Number(r.message_id),
+        mediaGroupId: r.media_group_id ? String(r.media_group_id) : null,
+      })),
+      CONFIG.MAX_MESSAGES_PER_COPY_CALL
+    );
+
+    const maxMsgId = Number(rows[rows.length - 1]!.message_id);
+    const now = Date.now();
+
+    this.sql.exec(
+      `INSERT INTO broadcast_jobs
+         (source_id, source_title, chunks_json, total_items, status, panel_messages_json, created_at)
+       VALUES (?, ?, ?, ?, 'QUEUED', ?, ?)`,
+      meta.source_id,
+      meta.source_title || 'Source',
+      JSON.stringify(chunks),
+      rows.length,
+      meta.panel_messages_json || '[]',
+      now
+    );
+
+    const inserted = this.sql.exec<{ id: number }>('SELECT last_insert_rowid() AS id').one();
+    this.sql.exec(
+      'DELETE FROM pending_items WHERE source_id = ? AND message_id <= ?',
+      meta.source_id,
+      maxMsgId
+    );
+
+    this.resetQueueMetaSync();
+    return { jobId: Number(inserted.id), itemCount: rows.length };
   }
 
   async enqueuePost(
@@ -272,11 +274,18 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   ): Promise<{ duplicate: boolean; firstMessage: boolean; itemCount: number }> {
     const now = Date.now();
 
-    const { duplicate, firstMessage, itemCount } = this.ctx.storage.transactionSync(() => {
+    const { duplicate, firstMessage, itemCount, frozenPrevPanels } = this.ctx.storage.transactionSync(() => {
       const meta = this.readQueueMeta();
+      let prevPanels: PanelMessageRef[] = [];
+
       if (meta.source_id && meta.source_id !== sourceId) {
-        this.sql.exec('DELETE FROM pending_items WHERE source_id != ?', sourceId);
-        this.resetQueueMetaSync();
+        if (meta.active) {
+          prevPanels = parsePanelMessages(meta.panel_messages_json);
+          this.freezeQueueIntoJobInternal();
+        } else {
+          this.sql.exec('DELETE FROM pending_items WHERE source_id != ?', sourceId);
+          this.resetQueueMetaSync();
+        }
       }
 
       const insertCursor = this.sql.exec(
@@ -288,7 +297,12 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       );
 
       if (insertCursor.rowsWritten === 0) {
-        return { duplicate: true, firstMessage: false, itemCount: this.countPending(sourceId) };
+        return {
+          duplicate: true,
+          firstMessage: false,
+          itemCount: this.countPending(sourceId),
+          frozenPrevPanels: prevPanels,
+        };
       }
 
       const freshMeta = this.readQueueMeta();
@@ -337,8 +351,22 @@ export class BroadcastCoordinator extends DurableObject<Env> {
         );
       }
 
-      return { duplicate: false, firstMessage: isFirst, itemCount: count };
+      return {
+        duplicate: false,
+        firstMessage: isFirst,
+        itemCount: count,
+        frozenPrevPanels: prevPanels,
+      };
     });
+
+    if (frozenPrevPanels.length > 0) {
+      await syncQueuePanelsAcrossAdmins(
+        this.env,
+        frozenPrevPanels,
+        `📦 <b>Previous Queue Queued for Dispatch</b>\n\nA new broadcast source started; this batch is locked in and will dispatch automatically.`,
+        null
+      );
+    }
 
     if (duplicate) {
       return { duplicate: true, firstMessage: false, itemCount };

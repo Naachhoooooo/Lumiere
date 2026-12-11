@@ -15,16 +15,24 @@ import { Repository } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
 import {
   broadcastToAdmins,
+  buildActiveJobText,
   buildProcessedSubscriberCardKeyboard,
   buildProcessedSubscriberCardText,
   buildQueuePanelText,
   buildRemoveConfirmKeyboard,
   buildRemoveConfirmText,
   buildRemoveReceiptText,
+  getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
 } from '../telegram/ui';
-import { getBroadcasterStub } from './admin';
+import {
+  buildReloadSnapshotText,
+  executeInsightsCommand,
+  executeStatusCommand,
+  executeUserListCommand,
+  getBroadcasterStub,
+} from './admin';
 
 function parsePositiveId(data: string, prefix: string): number | null {
   const num = Number(data.slice(prefix.length));
@@ -108,10 +116,10 @@ async function handleAccessRequestCallback(
   const fullName = formatDisplayName(firstName, lastName);
   const modNotice =
     `<b>New Subscriber Request</b>\n\n` +
-    `• <b>Telegram ID:</b> <code>${chatId}</code>\n` +
-    `• <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
-    `• <b>Username:</b> <code>${escapeHtml(username || 'N/A')}</code>\n` +
-    `• <b>Date:</b> <code>${getFormattedIST(new Date(now))}</code>`;
+    `• 🆔 <b>Telegram ID:</b> <code>${chatId}</code>\n` +
+    `• 👤 <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
+    `• 🔖 <b>Username:</b> <code>${escapeHtml(username || 'N/A')}</code>\n` +
+    `• 📅 <b>Date:</b> <code>${getFormattedIST(new Date(now))}</code>`;
 
   const cards = await broadcastToAdmins(env, modNotice, modKeyboard);
   if (cards.length > 0) {
@@ -390,9 +398,75 @@ async function handleQueueControlCallback(env: Env, cq: TgCallbackQuery): Promis
     await syncQueuePanelsAcrossAdmins(
       env,
       panelMessages,
-      `<b>Broadcast Queue Cancelled</b>\n\nAll pending queued items have been cleared and the dispatch timer has been reset.`,
+      `🛑 <b>Broadcast Queue Cancelled</b>\n\nAll pending queued items have been cleared and the dispatch timer has been reset.`,
       null
     );
+  }
+}
+
+async function handleLiveJobCallback(env: Env, cq: TgCallbackQuery): Promise<void> {
+  const { id: queryId, message } = cq;
+  const data = cq.data || '';
+  const stub = getBroadcasterStub(env);
+
+  if (data === 'job_refresh') {
+    const { activeJob } = await stub.getStatus();
+    if (!activeJob) {
+      await TelegramAPI.answerCallbackQuery(env, queryId, 'No active broadcast job.');
+      await editCallbackMessage(env, message, `✅ <b>Broadcast Job Finished</b>\n\nNo active job is running.`);
+      return;
+    }
+    await editCallbackMessage(
+      env,
+      message,
+      buildActiveJobText(activeJob),
+      getLiveJobControlKeyboard()
+    );
+    await TelegramAPI.answerCallbackQuery(env, queryId, 'Progress refreshed.');
+    return;
+  }
+
+  if (data === 'job_abort') {
+    const { abortedCount } = await stub.abortRunningJobs();
+    await TelegramAPI.answerCallbackQuery(
+      env,
+      queryId,
+      abortedCount > 0 ? `Aborted ${abortedCount} job(s).` : 'No active jobs to abort.'
+    );
+    await editCallbackMessage(
+      env,
+      message,
+      abortedCount > 0
+        ? `🛑 <b>Broadcast Aborted</b>\n\nHalted <code>${abortedCount}</code> active/queued job(s) and cleared pending retries.`
+        : `ℹ️ <b>No Active Jobs</b>\n\nThe broadcast had already finished.`
+    );
+  }
+}
+
+async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<void> {
+  const { id: queryId, from } = cq;
+  const adminId = Number(from.id);
+  const data = cq.data || '';
+
+  await TelegramAPI.answerCallbackQuery(env, queryId);
+
+  if (data === 'panel_status') {
+    await executeStatusCommand(env, adminId);
+    return;
+  }
+
+  if (data === 'panel_insights') {
+    await executeInsightsCommand(env, adminId);
+    return;
+  }
+
+  if (data === 'panel_users') {
+    await executeUserListCommand(env, adminId);
+    return;
+  }
+
+  if (data === 'panel_reload') {
+    await TelegramAPI.sendMessage(env, adminId, await buildReloadSnapshotText(env));
   }
 }
 
@@ -432,5 +506,15 @@ export async function handleCallbackQuery(
 
   if (data.startsWith('queue_')) {
     await handleQueueControlCallback(env, cq);
+    return;
+  }
+
+  if (data.startsWith('job_')) {
+    await handleLiveJobCallback(env, cq);
+    return;
+  }
+
+  if (data.startsWith('panel_')) {
+    await handleAdminPanelCallback(env, cq);
   }
 }

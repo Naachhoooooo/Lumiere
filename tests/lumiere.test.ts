@@ -16,6 +16,7 @@ import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
 import {
   buildProgressBar,
+  getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
   getConfigPickerKeyboard,
 } from '../src/telegram/ui';
@@ -329,6 +330,18 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     assert.equal(buildProgressBar(0, 0), '░░░░░░░░░░ 0%');
     assert.equal(buildProgressBar(5, 10), '█████░░░░░ 50%');
     assert.equal(buildProgressBar(15, 10), '██████████ 100%');
+  });
+
+  it('builds emoji-free admin panel buttons with Userbase and Configurations', () => {
+    const kb = getAdminControlPanelKeyboard();
+    assert.deepEqual(
+      kb.inline_keyboard.map((row) => row.map((b) => b.text)),
+      [
+        ['Status', 'Insights'],
+        ['Userbase', 'Configurations'],
+        ['Reload'],
+      ]
+    );
   });
 
   it('builds clean inline config card and admin-free group picker', () => {

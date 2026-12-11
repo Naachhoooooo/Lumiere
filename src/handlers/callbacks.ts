@@ -34,7 +34,7 @@ import {
   executeConfigCommand,
   executeInsightsCommand,
   executeStatusCommand,
-  executeUserListCommand,
+  executeUserbaseCommand,
   getBroadcasterStub,
 } from './admin';
 
@@ -465,7 +465,7 @@ async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<
   }
 
   if (data === 'panel_users') {
-    await executeUserListCommand(env, adminId);
+    await executeUserbaseCommand(env, adminId);
     return;
   }
 

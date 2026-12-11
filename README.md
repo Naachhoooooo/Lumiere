@@ -36,7 +36,7 @@ It is built for the Cloudflare Workers **free plan**: zero runtime dependencies,
 | **Adaptive pacing** | Waves are paced to ~22 msg/s, under Telegram's ~30 msg/s limit, with a 5-socket worker pool under Cloudflare's 6-connection cap. |
 | **Moderated onboarding** | Users request access, and any admin can approve or reject from an inline card. The transition is atomic, so two admins tapping at once can't double-process. |
 | **Safe `/remove`** | Two-step removal by numeric ID or `@username`, with duplicate-handle disambiguation, protection for admins, and an audit-trail event. |
-| **Analytics** | `/insights` shows reach, engagement, reactions, churn and rejoins. `/userlist` shows a directory summary. |
+| **Analytics** | `/insights` shows reach, engagement, reactions, churn and rejoins. `/userbase` shows a userbase summary. |
 | **Monthly report + backup** | On the 1st of each month at 10:00 IST, a cron sends all admins an executive report plus a restorable D1 `.sql` backup, and prunes telemetry older than 90 days. |
 
 ## Architecture
@@ -167,7 +167,7 @@ Add the bot as an **admin** of your source channel (or group) so it can read and
 | `/cancel` | Clear the pending (not yet frozen) queue |
 | `/abort` | Halt running or queued jobs and clear retries |
 | `/insights` | Audience and engagement analytics |
-| `/userlist` | Subscriber directory and pending requests |
+| `/userbase` | Subscriber userbase and pending requests |
 | `/remove <id \| @username>` | Two-step confirmed subscriber removal |
 | `/config [<id> \| clear]` | Set or clear the optional sharing group/channel destination |
 | `/reload` | Re-sync source channel info and admin list |

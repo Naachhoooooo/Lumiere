@@ -17,7 +17,7 @@ import {
   buildRemoveConfirmText,
   buildRemoveMultiMatchKeyboard,
   buildRemoveMultiMatchText,
-  buildUserListText,
+  buildUserbaseText,
   formatDestinationType,
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
@@ -85,8 +85,8 @@ export async function handleAdminMessage(
     return;
   }
 
-  if (cmd === '/userlist') {
-    await executeUserListCommand(env, chatId);
+  if (cmd === '/userbase') {
+    await executeUserbaseCommand(env, chatId);
     return;
   }
 
@@ -346,9 +346,9 @@ export async function executeInsightsCommand(env: Env, adminChatId: number): Pro
   await TelegramAPI.sendMessage(env, adminChatId, buildInsightsText(data));
 }
 
-export async function executeUserListCommand(env: Env, adminChatId: number): Promise<void> {
+export async function executeUserbaseCommand(env: Env, adminChatId: number): Promise<void> {
   const dir = await Repository.getUserDirectorySummary(env, CONFIG.MAX_PENDING_PREVIEW);
-  await TelegramAPI.sendMessage(env, adminChatId, buildUserListText(dir));
+  await TelegramAPI.sendMessage(env, adminChatId, buildUserbaseText(dir));
 }
 
 async function sendRemovePromptOrBlocked(

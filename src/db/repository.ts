@@ -574,7 +574,7 @@ export const Repository = {
   },
 
   /**
-   * O(1)-read /userlist summary: 1 D1 batch (counts + bounded pending preview).
+   * O(1)-read /userbase summary: 1 D1 batch (counts + bounded pending preview).
    */
   async getUserDirectorySummary(
     env: Env,

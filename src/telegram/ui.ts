@@ -106,7 +106,7 @@ export function buildAdminControlPanelText(sourceInfo: SourceInfo): string {
     `• <code>/cancel</code> — Clear pending collection queue\n` +
     `• <code>/abort</code> — Halt active or queued job\n\n` +
     `<b>Vault &amp; Analytics</b>\n` +
-    `• <code>/userlist</code> — Subscriber directory &amp; pending queue\n` +
+    `• <code>/userbase</code> — Userbase &amp; pending queue\n` +
     `• <code>/insights</code> — Reach, engagement &amp; reactions\n` +
     `• <code>/remove &lt;id | @user&gt;</code> — 2-step subscriber removal\n` +
     `• <code>/config</code> — Optional sharing group/channel\n` +
@@ -121,14 +121,14 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [
-        { text: '📊 Status', callback_data: 'panel_status' },
-        { text: '📈 Insights', callback_data: 'panel_insights' },
+        { text: 'Status', callback_data: 'panel_status' },
+        { text: 'Insights', callback_data: 'panel_insights' },
       ],
       [
-        { text: '👥 Directory', callback_data: 'panel_users' },
-        { text: '⚙️ Config', callback_data: 'panel_config' },
+        { text: 'Userbase', callback_data: 'panel_users' },
+        { text: 'Configurations', callback_data: 'panel_config' },
       ],
-      [{ text: '🔄 Reload', callback_data: 'panel_reload' }],
+      [{ text: 'Reload', callback_data: 'panel_reload' }],
     ],
   };
 }
@@ -243,9 +243,9 @@ export function buildInsightsText(data: InsightsData): string {
   );
 }
 
-export function buildUserListText(dir: UserDirectorySummary): string {
+export function buildUserbaseText(dir: UserDirectorySummary): string {
   let text =
-    `👥 <b>Subscriber Directory</b>\n\n` +
+    `👥 <b>Userbase</b>\n\n` +
     `• <b>Total Registered:</b> <code>${dir.total}</code>\n` +
     `• ✅ <b>Active:</b> <code>${dir.approved}</code>\n` +
     `• ⏳ <b>Pending:</b> <code>${dir.pending}</code>\n` +

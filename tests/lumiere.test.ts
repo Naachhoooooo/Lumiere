@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
+import { timingSafeEqual as nodeTimingSafeEqual, webcrypto } from 'node:crypto';
 import worker from '../src/index';
 import { buildAlbumAwareChunks } from '../src/do/chunker';
 import {
@@ -23,7 +23,8 @@ import {
 import type { Env } from '../src/env';
 
 // Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
-const subtle = globalThis.crypto.subtle as SubtleCrypto & {
+const runtimeCrypto = (globalThis as { crypto?: Crypto }).crypto ?? (webcrypto as unknown as Crypto);
+const subtle = runtimeCrypto.subtle as SubtleCrypto & {
   timingSafeEqual?: (a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView) => boolean;
 };
 if (typeof subtle.timingSafeEqual !== 'function') {
@@ -33,6 +34,11 @@ if (typeof subtle.timingSafeEqual !== 'function') {
     return nodeTimingSafeEqual(viewA, viewB);
   };
 }
+
+const sharedDummyCtx = {
+  waitUntil() {},
+  passThroughOnException() {},
+} as unknown as ExecutionContext;
 
 describe('buildAlbumAwareChunks', () => {
   it('returns empty array for empty input', () => {
@@ -138,11 +144,6 @@ describe('monthlyReport SQL backup builder', () => {
 });
 
 describe('Worker entrypoint HTTP & auth boundaries', () => {
-  const dummyCtx = {
-    waitUntil() {},
-    passThroughOnException() {},
-  } as unknown as ExecutionContext;
-
   const baseEnv = {
     BOT_TOKEN: 'test-token',
     WEBHOOK_SECRET: 'super_secret_token_123',
@@ -151,7 +152,7 @@ describe('Worker entrypoint HTTP & auth boundaries', () => {
   } as unknown as Env;
 
   it('returns minimal health response without secrets', async () => {
-    const res = await worker.fetch(new Request('https://example.com/health'), baseEnv, dummyCtx);
+    const res = await worker.fetch(new Request('https://example.com/health'), baseEnv, sharedDummyCtx);
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true, service: 'lumiere', version: VERSION });
   });
@@ -161,7 +162,7 @@ describe('Worker entrypoint HTTP & auth boundaries', () => {
     const res = await worker.fetch(
       new Request('https://example.com/webhook', { method: 'POST', body: '{}' }),
       noSecretEnv,
-      dummyCtx
+      sharedDummyCtx
     );
     assert.equal(res.status, 500);
   });
@@ -174,7 +175,7 @@ describe('Worker entrypoint HTTP & auth boundaries', () => {
         body: 'not-even-json',
       }),
       baseEnv,
-      dummyCtx
+      sharedDummyCtx
     );
     assert.equal(res.status, 403);
   });
@@ -187,23 +188,18 @@ describe('Worker entrypoint HTTP & auth boundaries', () => {
         body: '{bad-json',
       }),
       baseEnv,
-      dummyCtx
+      sharedDummyCtx
     );
     assert.equal(res.status, 400);
   });
 
   it('returns 404 on unknown routes', async () => {
-    const res = await worker.fetch(new Request('https://example.com/unknown'), baseEnv, dummyCtx);
+    const res = await worker.fetch(new Request('https://example.com/unknown'), baseEnv, sharedDummyCtx);
     assert.equal(res.status, 404);
   });
 });
 
 describe('Group source authorization', () => {
-  const dummyCtx = {
-    waitUntil() {},
-    passThroughOnException() {},
-  } as unknown as ExecutionContext;
-
   function makeGroupEnv(enqueued: number[]) {
     const mockDb = {
       prepare() {
@@ -246,7 +242,7 @@ describe('Group source authorization', () => {
   it('ignores non-admin messages in a group source chat', async () => {
     const enqueued: number[] = [];
     const env = makeGroupEnv(enqueued);
-    await routeTelegramUpdate(env, dummyCtx, {
+    await routeTelegramUpdate(env, sharedDummyCtx, {
       update_id: 1,
       message: {
         message_id: 55,
@@ -261,7 +257,7 @@ describe('Group source authorization', () => {
   it('enqueues admin messages in a group source chat', async () => {
     const enqueued: number[] = [];
     const env = makeGroupEnv(enqueued);
-    await routeTelegramUpdate(env, dummyCtx, {
+    await routeTelegramUpdate(env, sharedDummyCtx, {
       update_id: 2,
       message: {
         message_id: 56,
@@ -275,11 +271,6 @@ describe('Group source authorization', () => {
 });
 
 describe('Admin direct-forward broadcast & UI helpers', () => {
-  const dummyCtx = {
-    waitUntil() {},
-    passThroughOnException() {},
-  } as unknown as ExecutionContext;
-
   it('enqueues forwarded or media messages sent by an admin in private DM', async () => {
     const calls: Array<{ sourceId: string; title: string; msgId: number }> = [];
     const env = {
@@ -299,7 +290,7 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     } as unknown as Env;
 
     // Forwarded text/file in admin DM -> enqueues
-    await routeTelegramUpdate(env, dummyCtx, {
+    await routeTelegramUpdate(env, sharedDummyCtx, {
       update_id: 10,
       message: {
         message_id: 77,
@@ -311,7 +302,7 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     });
 
     // Plain non-forwarded admin chat -> does NOT enqueue
-    await routeTelegramUpdate(env, dummyCtx, {
+    await routeTelegramUpdate(env, sharedDummyCtx, {
       update_id: 11,
       message: {
         message_id: 78,
@@ -385,7 +376,7 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
       },
     } as unknown as Env;
 
-    await routeTelegramUpdate(env, dummyCtx, {
+    await routeTelegramUpdate(env, sharedDummyCtx, {
       update_id: 12,
       message: {
         message_id: 80,

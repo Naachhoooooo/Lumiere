@@ -6,7 +6,7 @@
   "description": "Production serverless Telegram media distribution node for Cloudflare Workers Free Tier (D1 + SQLite Durable Object).",
   "scripts": {
     "dev": "wrangler dev",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tests/tsconfig.json --noEmit",
     "types": "wrangler types",
     "test": "node scripts/run-tests.mjs",
     "check": "npm run types && npm run typecheck && npm test",
@@ -19,6 +19,7 @@
     "webhook:delete": "node scripts/setup-webhook.mjs delete"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "typescript": "^5.9.3",
     "wrangler": "^4.173.1"
   }

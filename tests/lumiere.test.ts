@@ -14,11 +14,7 @@ import {
 } from '../src/config';
 import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
-import {
-  buildProgressBar,
-  getConfigInlineKeyboard,
-  getConfigPickerKeyboard,
-} from '../src/telegram/ui';
+import { buildProgressBar, getConfigPickerKeyboard } from '../src/telegram/ui';
 import type { Env } from '../src/env';
 
 // Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
@@ -331,21 +327,16 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     assert.equal(buildProgressBar(15, 10), '██████████ 100%');
   });
 
-  it('builds clean inline config card and admin-free group picker', () => {
-    const inlineNoDest = getConfigInlineKeyboard(false);
-    assert.equal(inlineNoDest.inline_keyboard.length, 1);
-    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.callback_data, 'cfg_select');
-
-    const inlineWithDest = getConfigInlineKeyboard(true);
-    assert.equal(inlineWithDest.inline_keyboard.length, 2);
-    assert.equal(inlineWithDest.inline_keyboard[1]?.[0]?.callback_data, 'cfg_clear');
-
-    const kb = getConfigPickerKeyboard();
+  it('builds native request_chat picker keyboard for group and channel', () => {
+    const kb = getConfigPickerKeyboard(true);
     const row1 = kb.keyboard[0]!;
     assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
-    assert.equal(row1[0]?.request_chat?.bot_administrator_rights, undefined);
+    assert.equal(row1[0]?.request_chat?.user_administrator_rights?.can_manage_chat, true);
+    assert.equal(row1[0]?.request_chat?.bot_administrator_rights?.can_manage_chat, true);
     assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
-    assert.equal(kb.keyboard[1]?.[0]?.text, '✖️ Cancel');
+    assert.equal(row1[1]?.request_chat?.user_administrator_rights?.can_post_messages, true);
+    assert.equal(row1[1]?.request_chat?.bot_administrator_rights?.can_post_messages, true);
+    assert.equal(kb.keyboard[1]?.[0]?.text, '🗑 Remove Destination');
   });
 
   it('ignores non-admin chat_shared payloads', async () => {

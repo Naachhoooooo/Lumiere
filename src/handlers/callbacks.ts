@@ -16,15 +16,12 @@ import { TelegramAPI } from '../telegram/client';
 import {
   broadcastToAdmins,
   buildActiveJobText,
-  buildConfigPanelText,
   buildProcessedSubscriberCardKeyboard,
   buildProcessedSubscriberCardText,
   buildQueuePanelText,
   buildRemoveConfirmKeyboard,
   buildRemoveConfirmText,
   buildRemoveReceiptText,
-  getConfigInlineKeyboard,
-  getConfigPickerKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
@@ -479,34 +476,6 @@ async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<
   }
 }
 
-async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void> {
-  const { id: queryId, from, message } = cq;
-  const adminId = Number(from.id);
-  const data = cq.data || '';
-
-  if (data === 'cfg_select') {
-    await TelegramAPI.answerCallbackQuery(env, queryId);
-    await TelegramAPI.sendMessage(
-      env,
-      adminId,
-      `🎯 <b>Select Sharing Destination</b>\n\nChoose a group or channel below, or send <code>/config &lt;chat_id&gt;</code>.`,
-      getConfigPickerKeyboard()
-    );
-    return;
-  }
-
-  if (data === 'cfg_clear') {
-    await Repository.clearSharingDestination(env);
-    await TelegramAPI.answerCallbackQuery(env, queryId, 'Sharing destination removed.');
-    await editCallbackMessage(
-      env,
-      message,
-      buildConfigPanelText(null),
-      getConfigInlineKeyboard(false)
-    );
-  }
-}
-
 export async function handleCallbackQuery(
   env: Env,
   ctx: ExecutionContext,
@@ -553,10 +522,5 @@ export async function handleCallbackQuery(
 
   if (data.startsWith('panel_')) {
     await handleAdminPanelCallback(env, cq);
-    return;
-  }
-
-  if (data.startsWith('cfg_')) {
-    await handleConfigCallback(env, cq);
   }
 }

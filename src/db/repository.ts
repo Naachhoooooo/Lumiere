@@ -39,6 +39,15 @@ export interface SourceInfo {
   sourceType: string;
 }
 
+export interface SharingDestinationRecord {
+  chatId: string;
+  chatTitle: string;
+  chatType: string;
+  chatUsername: string;
+  configuredById: number;
+  updatedAt: number;
+}
+
 export interface BroadcastLogInput {
   sourceId: string;
   sourceTitle: string;
@@ -100,6 +109,7 @@ export interface MonthlyReportData {
 export interface BackupTableDump {
   subscribers: Array<Record<string, unknown>>;
   sourceConfig: Array<Record<string, unknown>>;
+  sharingDestination: Array<Record<string, unknown>>;
   reviewCards: Array<Record<string, unknown>>;
   broadcastLog: Array<Record<string, unknown>>;
 }
@@ -396,6 +406,104 @@ export const Repository = {
       "SELECT COUNT(*) AS cnt FROM subscribers WHERE status = 'APPROVED'"
     ).first<{ cnt: number }>();
     return Number(row?.cnt || 0);
+  },
+
+  async getSharingDestination(env: Env): Promise<SharingDestinationRecord | null> {
+    try {
+      const row = await env.DB.prepare(
+        'SELECT chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at FROM sharing_destination WHERE id = 1'
+      ).first<{
+        chat_id: string;
+        chat_title: string;
+        chat_type: string;
+        chat_username: string;
+        configured_by_id: number;
+        updated_at: number;
+      }>();
+      if (!row || !row.chat_id) return null;
+      return {
+        chatId: String(row.chat_id),
+        chatTitle: String(row.chat_title || 'Destination'),
+        chatType: String(row.chat_type || 'unknown'),
+        chatUsername: String(row.chat_username || ''),
+        configuredById: Number(row.configured_by_id || 0),
+        updatedAt: Number(row.updated_at || 0),
+      };
+    } catch {
+      // Graceful fallback if migration 0002 has not been applied yet
+      return null;
+    }
+  },
+
+  async setSharingDestination(
+    env: Env,
+    dest: Omit<SharingDestinationRecord, 'updatedAt'>
+  ): Promise<void> {
+    await env.DB.prepare(
+      `INSERT INTO sharing_destination
+         (id, chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         chat_id          = excluded.chat_id,
+         chat_title       = excluded.chat_title,
+         chat_type        = excluded.chat_type,
+         chat_username    = excluded.chat_username,
+         configured_by_id = excluded.configured_by_id,
+         updated_at       = excluded.updated_at`
+    )
+      .bind(
+        dest.chatId,
+        dest.chatTitle,
+        dest.chatType,
+        dest.chatUsername,
+        dest.configuredById,
+        Date.now()
+      )
+      .run();
+  },
+
+  async clearSharingDestination(env: Env): Promise<boolean> {
+    const res = await env.DB.prepare('DELETE FROM sharing_destination WHERE id = 1').run();
+    return Number(res.meta.changes || 0) > 0;
+  },
+
+  async getBroadcastTargetsSummary(
+    env: Env
+  ): Promise<{ approvedCount: number; destination: SharingDestinationRecord | null }> {
+    try {
+      const batchResults = await env.DB.batch([
+        env.DB.prepare("SELECT COUNT(*) AS cnt FROM subscribers WHERE status = 'APPROVED'"),
+        env.DB.prepare(
+          'SELECT chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at FROM sharing_destination WHERE id = 1'
+        ),
+      ]);
+      const cntRow = (batchResults[0]?.results?.[0] || {}) as { cnt?: number };
+      const destRow = (batchResults[1]?.results?.[0] || null) as {
+        chat_id?: string;
+        chat_title?: string;
+        chat_type?: string;
+        chat_username?: string;
+        configured_by_id?: number;
+        updated_at?: number;
+      } | null;
+
+      return {
+        approvedCount: Number(cntRow.cnt || 0),
+        destination:
+          destRow && destRow.chat_id
+            ? {
+                chatId: String(destRow.chat_id),
+                chatTitle: String(destRow.chat_title || 'Destination'),
+                chatType: String(destRow.chat_type || 'unknown'),
+                chatUsername: String(destRow.chat_username || ''),
+                configuredById: Number(destRow.configured_by_id || 0),
+                updatedAt: Number(destRow.updated_at || 0),
+              }
+            : null,
+      };
+    } catch {
+      return { approvedCount: await this.countApprovedUsers(env), destination: null };
+    }
   },
 
   /**
@@ -807,6 +915,7 @@ export const Repository = {
     const batchResults = await env.DB.batch([
       env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
       env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
+      env.DB.prepare('SELECT * FROM sharing_destination ORDER BY id ASC'),
       env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
       env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
     ]);
@@ -814,8 +923,9 @@ export const Repository = {
     return {
       subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
       sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
-      reviewCards: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
-      broadcastLog: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+      sharingDestination: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
+      reviewCards: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+      broadcastLog: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
     };
   },
 

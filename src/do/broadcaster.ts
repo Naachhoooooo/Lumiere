@@ -557,13 +557,17 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       return { job: null, subrequestsUsed };
     }
 
-    const approvedCount = await Repository.countApprovedUsers(this.env);
+    const { approvedCount, destination } = await Repository.getBroadcastTargetsSummary(this.env);
     let used = subrequestsUsed + 1;
     const panels = parsePanelMessages(queued.panel_messages_json);
 
-    if (approvedCount === 0) {
+    const parsedDestId =
+      destination && destination.chatId !== queued.source_id ? Number(destination.chatId) : 0;
+    const destChatId = Number.isSafeInteger(parsedDestId) && parsedDestId < 0 ? parsedDestId : null;
+
+    if (approvedCount === 0 && destChatId === null) {
       this.sql.exec("UPDATE broadcast_jobs SET status = 'DONE' WHERE id = ?", queued.id);
-      const abortText = `<b>Broadcast Aborted</b>\n\nThe queue (${queued.total_items} items) was cleared because there are currently 0 approved subscribers.`;
+      const abortText = `<b>Broadcast Aborted</b>\n\nThe queue (${queued.total_items} items) was cleared because there are currently 0 approved subscribers and no sharing destination.`;
       if (panels.length > 0) {
         await syncQueuePanelsAcrossAdmins(this.env, panels, abortText, null);
       } else {
@@ -573,23 +577,35 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       return { job: null, subrequestsUsed: used };
     }
 
-    this.sql.exec(
-      "UPDATE broadcast_jobs SET status = 'RUNNING', total_subscribers = ?, started_at = ? WHERE id = ?",
-      approvedCount,
-      Date.now(),
-      queued.id
-    );
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "UPDATE broadcast_jobs SET status = 'RUNNING', total_subscribers = ?, started_at = ? WHERE id = ?",
+        approvedCount,
+        Date.now(),
+        queued.id
+      );
+      if (destChatId !== null) {
+        this.sql.exec(
+          'INSERT OR IGNORE INTO retry_queue (job_id, user_id, next_chunk_idx, attempts) VALUES (?, ?, 0, 0)',
+          queued.id,
+          destChatId
+        );
+      }
+    });
 
     logEvent('info', 'broadcast_job_started', {
       jobId: Number(queued.id),
       totalItems: Number(queued.total_items),
       approvedCount,
+      hasSharingDestination: destChatId !== null,
     });
 
+    const destSuffix =
+      destChatId !== null && destination ? ` + sharing destination (<code>${escapeHtml(destination.chatTitle)}</code>)` : '';
     await syncQueuePanelsAcrossAdmins(
       this.env,
       panels,
-      `🚀 <b>Broadcast Dispatched</b>\n\nProcessing <code>${queued.total_items}</code> queued item(s) for delivery to <code>${approvedCount}</code> active subscriber(s)...`,
+      `🚀 <b>Broadcast Dispatched</b>\n\nProcessing <code>${queued.total_items}</code> queued item(s) for delivery to <code>${approvedCount}</code> active subscriber(s)${destSuffix}...`,
       null
     );
     used += panels.length;
@@ -793,7 +809,14 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           stoppedEarly = true;
 
           if (outcome.kind === 'blocked') {
-            result.blockedUserIds.push(task.userId);
+            if (task.userId > 0) {
+              result.blockedUserIds.push(task.userId);
+            } else {
+              logEvent('warn', 'sharing_destination_unreachable', {
+                chatId: task.userId,
+                description: outcome.description,
+              });
+            }
             result.waveFailed += countRemainingItems(chunks, c);
           } else if (outcome.kind === 'rate_limited') {
             result.rateLimitRetryAfterSec = Math.max(
@@ -831,7 +854,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           });
         }
 
-        if (userDelivered > 0) {
+        if (userDelivered > 0 && task.userId > 0) {
           result.deliveryUpdates.push({ userId: task.userId, count: userDelivered });
         }
       }

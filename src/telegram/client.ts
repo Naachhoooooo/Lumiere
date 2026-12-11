@@ -4,7 +4,7 @@
 
 import { CONFIG, logEvent } from '../config';
 import { getCreds, type Env } from '../env';
-import type { InlineKeyboardMarkup, TgApiResponse, TgChat, TgMessage } from '../types/telegram';
+import type { InlineKeyboardMarkup, ReplyMarkup, TgApiResponse, TgChat, TgMessage } from '../types/telegram';
 
 export type CopyMessagesOutcome =
   | { kind: 'ok'; copiedCount: number }
@@ -102,7 +102,7 @@ export const TelegramAPI = {
     env: Env,
     chatId: number | string,
     text: string,
-    replyMarkup: InlineKeyboardMarkup | null = null,
+    replyMarkup: ReplyMarkup | null = null,
     parseMode: 'HTML' = 'HTML'
   ): Promise<TgMessage | null> {
     const payload: Record<string, unknown> = {

@@ -11,9 +11,14 @@ import {
   getFormattedIST,
 } from '../config';
 import { getCreds, type Env } from '../env';
-import type { InlineKeyboardMarkup } from '../types/telegram';
+import type {
+  ChatAdministratorRights,
+  InlineKeyboardMarkup,
+  ReplyKeyboardMarkup,
+} from '../types/telegram';
 import type {
   InsightsData,
+  SharingDestinationRecord,
   SourceInfo,
   SubscriberRecord,
   UserDirectorySummary,
@@ -105,6 +110,7 @@ export function buildAdminControlPanelText(sourceInfo: SourceInfo): string {
     `• <code>/userlist</code> — Subscriber directory &amp; pending queue\n` +
     `• <code>/insights</code> — Reach, engagement &amp; reactions\n` +
     `• <code>/remove &lt;id | @user&gt;</code> — 2-step subscriber removal\n` +
+    `• <code>/config</code> — Optional sharing group/channel\n` +
     `• <code>/reload</code> — Sync source info &amp; moderators\n\n` +
     `💡 <i>Tip: Forward or upload media directly to this chat to start a broadcast queue anytime.</i>\n\n` +
     `📡 <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
@@ -121,9 +127,86 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
       ],
       [
         { text: '👥 Directory', callback_data: 'panel_users' },
-        { text: '🔄 Reload', callback_data: 'panel_reload' },
+        { text: '⚙️ Config', callback_data: 'panel_config' },
       ],
+      [{ text: '🔄 Reload', callback_data: 'panel_reload' }],
     ],
+  };
+}
+
+const BASE_BOT_ADMIN_RIGHTS: ChatAdministratorRights = {
+  is_anonymous: false,
+  can_manage_chat: true,
+  can_delete_messages: false,
+  can_manage_video_chats: false,
+  can_restrict_members: false,
+  can_promote_members: false,
+  can_change_info: false,
+  can_invite_users: false,
+  can_post_stories: false,
+  can_edit_stories: false,
+  can_delete_stories: false,
+};
+
+export const CONFIG_CHAT_REQUEST_IDS = {
+  GROUP: 101,
+  CHANNEL: 102,
+} as const;
+
+export function buildConfigPanelText(dest: SharingDestinationRecord | null): string {
+  const currentBlock = dest
+    ? `• 🎯 <b>Destination:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
+      `• 🏷 <b>Type:</b> <code>${escapeHtml(dest.chatType)}</code>\n` +
+      `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
+      (dest.chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
+      `• 🕒 <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>`
+    : `• 🎯 <b>Destination:</b> <i>None configured</i>`;
+
+  return (
+    `⚙️ <b>Sharing Destination Config</b>\n\n` +
+    `Every broadcast is mirrored to at most <b>one</b> optional sharing group or channel alongside your approved subscribers.\n\n` +
+    `${currentBlock}\n\n` +
+    `Tap a button below to pick a chat and grant the bot required posting permissions (replaces any existing destination).`
+  );
+}
+
+export function getConfigPickerKeyboard(hasDestination: boolean): ReplyKeyboardMarkup {
+  const actionRow = hasDestination
+    ? [{ text: '🗑 Remove Destination' }, { text: '✖️ Close Config' }]
+    : [{ text: '✖️ Close Config' }];
+
+  return {
+    keyboard: [
+      [
+        {
+          text: '👥 Select Sharing Group',
+          request_chat: {
+            request_id: CONFIG_CHAT_REQUEST_IDS.GROUP,
+            chat_is_channel: false,
+            request_title: true,
+            request_username: true,
+            bot_administrator_rights: BASE_BOT_ADMIN_RIGHTS,
+          },
+        },
+        {
+          text: '📢 Select Sharing Channel',
+          request_chat: {
+            request_id: CONFIG_CHAT_REQUEST_IDS.CHANNEL,
+            chat_is_channel: true,
+            request_title: true,
+            request_username: true,
+            bot_administrator_rights: {
+              ...BASE_BOT_ADMIN_RIGHTS,
+              can_post_messages: true,
+            },
+          },
+        },
+      ],
+      actionRow,
+    ],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+    input_field_placeholder: 'Select a sharing group or channel...',
   };
 }
 

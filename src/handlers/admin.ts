@@ -4,11 +4,13 @@
 
 import { CONFIG, escapeHtml, formatDisplayName, formatTelegramHandle } from '../config';
 import { getCreds, type Env } from '../env';
+import type { TgChatShared } from '../types/telegram';
 import { Repository, type SubscriberRecord } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
 import {
   buildActiveJobText,
   buildAdminControlPanelText,
+  buildConfigPanelText,
   buildInsightsText,
   buildQueuePanelText,
   buildRemoveConfirmKeyboard,
@@ -17,6 +19,7 @@ import {
   buildRemoveMultiMatchText,
   buildUserListText,
   getAdminControlPanelKeyboard,
+  getConfigPickerKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
@@ -96,6 +99,31 @@ export async function handleAdminMessage(
     return;
   }
 
+  if (cmd === '/config') {
+    const subArg = (parts[1] || '').trim().toLowerCase();
+    if (subArg === 'clear' || subArg === 'remove') {
+      await clearSharingDestinationAndReply(env, chatId);
+      return;
+    }
+    await executeConfigCommand(env, chatId);
+    return;
+  }
+
+  if (text === '🗑 Remove Destination') {
+    await clearSharingDestinationAndReply(env, chatId);
+    return;
+  }
+
+  if (text === '✖️ Close Config') {
+    await TelegramAPI.sendMessage(
+      env,
+      chatId,
+      `✖️ <b>Config Closed</b>`,
+      { remove_keyboard: true }
+    );
+    return;
+  }
+
   if (cmd === '/broadcast_now') {
     const stub = getBroadcasterStub(env);
     const res = await stub.dispatchNow();
@@ -150,6 +178,82 @@ export async function handleAdminMessage(
     env,
     chatId,
     `💡 Forward or send media files here to start a broadcast queue, or send <code>/help</code> for commands.`
+  );
+}
+
+export async function executeConfigCommand(env: Env, adminChatId: number): Promise<void> {
+  const dest = await Repository.getSharingDestination(env);
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    buildConfigPanelText(dest),
+    getConfigPickerKeyboard(Boolean(dest))
+  );
+}
+
+async function clearSharingDestinationAndReply(env: Env, adminChatId: number): Promise<void> {
+  const removed = await Repository.clearSharingDestination(env);
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    removed
+      ? `🗑 <b>Sharing Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
+      : `ℹ️ <b>No Destination Configured</b>\n\nNo sharing group or channel was linked.`,
+    { remove_keyboard: true }
+  );
+}
+
+export async function handleChatShared(
+  env: Env,
+  adminChatId: number,
+  chatShared: TgChatShared
+): Promise<void> {
+  const { SOURCE_ID } = getCreds(env);
+  const sharedId = String(chatShared.chat_id);
+
+  if (SOURCE_ID && sharedId === SOURCE_ID) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(sharedId)}</code>) as the sharing destination.`,
+      { remove_keyboard: true }
+    );
+    return;
+  }
+
+  const chatInfo = await TelegramAPI.getChat(env, sharedId);
+  if (!chatInfo) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot was added to <code>${escapeHtml(sharedId)}</code> with permission to post, then run <code>/config</code> again.`,
+      { remove_keyboard: true }
+    );
+    return;
+  }
+
+  const chatTitle = chatInfo.title || chatShared.title || 'Sharing Destination';
+  const chatType = chatInfo.type || 'unknown';
+  const chatUsername = formatTelegramHandle(chatInfo.username || chatShared.username);
+
+  await Repository.setSharingDestination(env, {
+    chatId: sharedId,
+    chatTitle,
+    chatType,
+    chatUsername,
+    configuredById: adminChatId,
+  });
+
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    `✅ <b>Sharing Destination Linked</b>\n\n` +
+      `• 🎯 <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+      `• 🏷 <b>Type:</b> <code>${escapeHtml(chatType)}</code>\n` +
+      `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(sharedId)}</code>\n` +
+      (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
+      `\nAll future broadcasts will automatically mirror to this destination.`,
+    { remove_keyboard: true }
   );
 }
 

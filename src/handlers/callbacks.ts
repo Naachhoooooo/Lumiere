@@ -28,6 +28,7 @@ import {
 } from '../telegram/ui';
 import {
   buildReloadSnapshotText,
+  executeConfigCommand,
   executeInsightsCommand,
   executeStatusCommand,
   executeUserListCommand,
@@ -462,6 +463,11 @@ async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<
 
   if (data === 'panel_users') {
     await executeUserListCommand(env, adminId);
+    return;
+  }
+
+  if (data === 'panel_config') {
+    await executeConfigCommand(env, adminId);
     return;
   }
 

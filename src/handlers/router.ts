@@ -6,7 +6,11 @@ import { formatDisplayName } from '../config';
 import { getCreds, type Env } from '../env';
 import type { TgMessage, TgUpdate } from '../types/telegram';
 import { Repository } from '../db/repository';
-import { getBroadcasterStub, handleAdminMessage } from './admin';
+import {
+  getBroadcasterStub,
+  handleAdminMessage,
+  handleChatShared,
+} from './admin';
 import { handleCallbackQuery } from './callbacks';
 import { handleBotChatMemberUpdate, handleMessageReaction } from './telemetry';
 import { handleRegularUserMessage } from './user';
@@ -159,9 +163,15 @@ export async function routeTelegramUpdate(
 
     if (update.message.chat.type !== 'private') return;
     if (update.message.from?.is_bot) return;
-    if (!isBroadcastablePost(update.message)) return;
 
     const chatId = Number(update.message.chat.id);
+    if (ADMIN_IDS.includes(chatId) && update.message.chat_shared) {
+      await handleChatShared(env, chatId, update.message.chat_shared);
+      return;
+    }
+
+    if (!isBroadcastablePost(update.message)) return;
+
     if (ADMIN_IDS.includes(chatId)) {
       if (isDirectBroadcastCandidate(update.message)) {
         await handleAdminDirectForward(env, update.message);

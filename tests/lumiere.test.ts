@@ -14,7 +14,7 @@ import {
 } from '../src/config';
 import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
-import { buildProgressBar } from '../src/telegram/ui';
+import { buildProgressBar, getConfigPickerKeyboard } from '../src/telegram/ui';
 import type { Env } from '../src/env';
 
 // Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
@@ -117,6 +117,7 @@ describe('monthlyReport SQL backup builder', () => {
       {
         subscribers: [{ id: 101, first_name: "Ana's", status: 'APPROVED', is_premium: 1 }],
         sourceConfig: [{ id: 1, source_id: '-100123', source_title: 'Main', source_type: 'channel', synced_at: 1000 }],
+        sharingDestination: [],
         reviewCards: [],
         broadcastLog: [],
       },
@@ -324,5 +325,51 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     assert.equal(buildProgressBar(0, 0), '░░░░░░░░░░ 0%');
     assert.equal(buildProgressBar(5, 10), '█████░░░░░ 50%');
     assert.equal(buildProgressBar(15, 10), '██████████ 100%');
+  });
+
+  it('builds native request_chat picker keyboard for group and channel', () => {
+    const kb = getConfigPickerKeyboard(true);
+    const row1 = kb.keyboard[0]!;
+    assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
+    assert.equal(row1[0]?.request_chat?.bot_administrator_rights?.can_manage_chat, true);
+    assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
+    assert.equal(row1[1]?.request_chat?.bot_administrator_rights?.can_post_messages, true);
+    assert.equal(kb.keyboard[1]?.[0]?.text, '🗑 Remove Destination');
+  });
+
+  it('ignores non-admin chat_shared payloads', async () => {
+    let sharingSaved = false;
+    const env = {
+      BOT_TOKEN: 'test',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: {
+        prepare(sql: string) {
+          if (sql.includes('sharing_destination')) {
+            sharingSaved = true;
+          }
+          return {
+            bind() {
+              return this;
+            },
+            async run() {
+              return { meta: { changes: 0 } };
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+
+    await routeTelegramUpdate(env, dummyCtx, {
+      update_id: 12,
+      message: {
+        message_id: 80,
+        from: { id: 9999, first_name: 'Attacker' },
+        chat: { id: 9999, type: 'private' },
+        chat_shared: { request_id: 101, chat_id: -100555 },
+      },
+    });
+    assert.equal(sharingSaved, false);
   });
 });

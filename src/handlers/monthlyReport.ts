@@ -116,6 +116,16 @@ export function buildD1BackupSql(
     `  synced_at INTEGER DEFAULT 0`,
     `);`,
     ``,
+    `CREATE TABLE IF NOT EXISTS sharing_destination (`,
+    `  id INTEGER PRIMARY KEY CHECK (id = 1),`,
+    `  chat_id TEXT NOT NULL DEFAULT '',`,
+    `  chat_title TEXT NOT NULL DEFAULT '',`,
+    `  chat_type TEXT NOT NULL DEFAULT 'unknown',`,
+    `  chat_username TEXT NOT NULL DEFAULT '',`,
+    `  configured_by_id INTEGER DEFAULT 0,`,
+    `  updated_at INTEGER NOT NULL DEFAULT 0`,
+    `);`,
+    ``,
     `CREATE TABLE IF NOT EXISTS broadcast_log (`,
     `  id INTEGER PRIMARY KEY AUTOINCREMENT,`,
     `  source_id TEXT NOT NULL,`,
@@ -149,6 +159,13 @@ export function buildD1BackupSql(
     'source_config',
     ['id', 'source_id', 'source_title', 'source_type', 'synced_at'],
     dump.sourceConfig
+  );
+
+  appendInsertStatements(
+    lines,
+    'sharing_destination',
+    ['id', 'chat_id', 'chat_title', 'chat_type', 'chat_username', 'configured_by_id', 'updated_at'],
+    dump.sharingDestination
   );
 
   appendInsertStatements(

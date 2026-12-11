@@ -17,6 +17,7 @@ dist/
 
 # Generated Wrangler / editor / local agent artifacts
 .agents/
+AGENTS.md
 .DS_Store
 Thumbs.db
 *.log

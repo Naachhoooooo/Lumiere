@@ -77,7 +77,6 @@ flowchart LR
 
 ```
 Lumiere/
-├── AGENTS.md                    # Free-tier invariants & coding rules
 ├── migrations/                  # D1 schema + indexes (idempotent, non-destructive)
 ├── scripts/
 │   ├── run-tests.mjs            # Fast esbuild + node:test runner

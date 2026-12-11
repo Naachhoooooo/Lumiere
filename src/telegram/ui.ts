@@ -12,7 +12,6 @@ import {
 } from '../config';
 import { getCreds, type Env } from '../env';
 import type {
-  ChatAdministratorRights,
   InlineKeyboardMarkup,
   ReplyKeyboardMarkup,
 } from '../types/telegram';
@@ -134,25 +133,6 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
   };
 }
 
-const GROUP_ADMIN_RIGHTS: ChatAdministratorRights = {
-  is_anonymous: false,
-  can_manage_chat: true,
-  can_delete_messages: false,
-  can_manage_video_chats: false,
-  can_restrict_members: false,
-  can_promote_members: false,
-  can_change_info: false,
-  can_invite_users: false,
-  can_post_stories: false,
-  can_edit_stories: false,
-  can_delete_stories: false,
-};
-
-const CHANNEL_ADMIN_RIGHTS: ChatAdministratorRights = {
-  ...GROUP_ADMIN_RIGHTS,
-  can_post_messages: true,
-};
-
 export const CONFIG_CHAT_REQUEST_IDS = {
   GROUP: 101,
   CHANNEL: 102,
@@ -171,46 +151,51 @@ export function buildConfigPanelText(dest: SharingDestinationRecord | null): str
     `⚙️ <b>Sharing Destination Config</b>\n\n` +
     `Every broadcast is mirrored to at most <b>one</b> optional sharing group or channel alongside your approved subscribers.\n\n` +
     `${currentBlock}\n\n` +
-    `Tap a button below to pick a chat and grant the bot required posting permissions (replaces any existing destination).`
+    `<i>Send <code>/config &lt;chat_id&gt;</code> or tap <b>Select Destination</b> below.</i>`
   );
 }
 
-export function getConfigPickerKeyboard(hasDestination: boolean): ReplyKeyboardMarkup {
-  const actionRow = hasDestination
-    ? [{ text: '🗑 Remove Destination' }, { text: '✖️ Close Config' }]
-    : [{ text: '✖️ Close Config' }];
+export function getConfigInlineKeyboard(hasDestination: boolean): InlineKeyboardMarkup {
+  const rows: InlineKeyboardMarkup['inline_keyboard'] = [
+    [{ text: '🎯 Select Destination', callback_data: 'cfg_select' }],
+  ];
+  if (hasDestination) {
+    rows.push([{ text: '🗑 Remove Destination', callback_data: 'cfg_clear' }]);
+  }
+  return { inline_keyboard: rows };
+}
 
+/**
+ * Native Telegram chat picker (no admin-level access required for groups).
+ */
+export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
   return {
     keyboard: [
       [
         {
-          text: '👥 Select Sharing Group',
+          text: '👥 Select Group',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.GROUP,
             chat_is_channel: false,
             request_title: true,
             request_username: true,
-            user_administrator_rights: GROUP_ADMIN_RIGHTS,
-            bot_administrator_rights: GROUP_ADMIN_RIGHTS,
           },
         },
         {
-          text: '📢 Select Sharing Channel',
+          text: '📢 Select Channel',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.CHANNEL,
             chat_is_channel: true,
             request_title: true,
             request_username: true,
-            user_administrator_rights: CHANNEL_ADMIN_RIGHTS,
-            bot_administrator_rights: CHANNEL_ADMIN_RIGHTS,
           },
         },
       ],
-      actionRow,
+      [{ text: '✖️ Cancel' }],
     ],
     resize_keyboard: true,
     one_time_keyboard: true,
-    input_field_placeholder: 'Select a sharing group or channel...',
+    input_field_placeholder: 'Pick a chat or send /config <chat_id>...',
   };
 }
 

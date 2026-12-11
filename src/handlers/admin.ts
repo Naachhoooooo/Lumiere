@@ -19,7 +19,7 @@ import {
   buildRemoveMultiMatchText,
   buildUserListText,
   getAdminControlPanelKeyboard,
-  getConfigPickerKeyboard,
+  getConfigInlineKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
@@ -100,25 +100,38 @@ export async function handleAdminMessage(
   }
 
   if (cmd === '/config') {
-    const subArg = (parts[1] || '').trim().toLowerCase();
-    if (subArg === 'clear' || subArg === 'remove') {
+    const subArg = (parts[1] || '').trim();
+    const lowerArg = subArg.toLowerCase();
+
+    if (!subArg) {
+      await executeConfigCommand(env, chatId);
+      return;
+    }
+
+    if (lowerArg === 'clear' || lowerArg === 'remove') {
       await clearSharingDestinationAndReply(env, chatId);
       return;
     }
-    await executeConfigCommand(env, chatId);
-    return;
-  }
 
-  if (text === '🗑 Remove Destination') {
-    await clearSharingDestinationAndReply(env, chatId);
-    return;
-  }
+    if (/^-?\d{5,20}$/.test(subArg)) {
+      await linkSharingDestinationById(env, chatId, subArg, undefined, undefined, false);
+      return;
+    }
 
-  if (text === '✖️ Close Config') {
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `✖️ <b>Config Closed</b>`,
+      `ℹ️ <b>Usage:</b> <code>/config</code>, <code>/config &lt;chat_id&gt;</code>, or <code>/config clear</code>\n\n` +
+        `• Example: <code>/config -1001234567890</code>`
+    );
+    return;
+  }
+
+  if (text === '✖️ Cancel') {
+    await TelegramAPI.sendMessage(
+      env,
+      chatId,
+      `✖️ <b>Picker Closed</b>`,
       { remove_keyboard: true }
     );
     return;
@@ -187,7 +200,7 @@ export async function executeConfigCommand(env: Env, adminChatId: number): Promi
     env,
     adminChatId,
     buildConfigPanelText(dest),
-    getConfigPickerKeyboard(Boolean(dest))
+    getConfigInlineKeyboard(Boolean(dest))
   );
 }
 
@@ -203,57 +216,96 @@ async function clearSharingDestinationAndReply(env: Env, adminChatId: number): P
   );
 }
 
-export async function handleChatShared(
+async function linkSharingDestinationById(
   env: Env,
   adminChatId: number,
-  chatShared: TgChatShared
+  targetId: string,
+  fallbackTitle?: string,
+  fallbackUsername?: string,
+  removeReplyKeyboard = true
 ): Promise<void> {
   const { SOURCE_ID } = getCreds(env);
-  const sharedId = String(chatShared.chat_id);
+  const cleanupMarkup = removeReplyKeyboard ? ({ remove_keyboard: true } as const) : null;
 
-  if (SOURCE_ID && sharedId === SOURCE_ID) {
+  if (Number(targetId) >= 0) {
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `⚠️ <b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(sharedId)}</code>) as the sharing destination.`,
-      { remove_keyboard: true }
+      `⚠️ <b>Invalid Chat ID</b>\n\nGroup and channel IDs must be negative (for example <code>-1001234567890</code>).`,
+      cleanupMarkup
     );
     return;
   }
 
-  const chatInfo = await TelegramAPI.getChat(env, sharedId);
-  if (!chatInfo) {
+  if (SOURCE_ID && targetId === SOURCE_ID) {
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `⚠️ <b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot was added to <code>${escapeHtml(sharedId)}</code> with permission to post, then run <code>/config</code> again.`,
-      { remove_keyboard: true }
+      `⚠️ <b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the sharing destination.`,
+      cleanupMarkup
     );
     return;
   }
 
-  const chatTitle = chatInfo.title || chatShared.title || 'Sharing Destination';
+  const chatInfo = await TelegramAPI.getChat(env, targetId);
+  if (!chatInfo || chatInfo.type === 'private') {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot is a member of <code>${escapeHtml(targetId)}</code> (or admin with post permission for channels), then try again.`,
+      cleanupMarkup
+    );
+    return;
+  }
+
+  const chatTitle = chatInfo.title || fallbackTitle || 'Sharing Destination';
   const chatType = chatInfo.type || 'unknown';
-  const chatUsername = formatTelegramHandle(chatInfo.username || chatShared.username);
+  const chatUsername = formatTelegramHandle(chatInfo.username || fallbackUsername);
 
   await Repository.setSharingDestination(env, {
-    chatId: sharedId,
+    chatId: targetId,
     chatTitle,
     chatType,
     chatUsername,
     configuredById: adminChatId,
   });
 
+  if (removeReplyKeyboard) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `✅ <b>Sharing Destination Linked</b>\n\n` +
+        `• 🎯 <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+        `• 🏷 <b>Type:</b> <code>${escapeHtml(chatType)}</code>\n` +
+        `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
+        (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
+        `\nAll future broadcasts will automatically mirror to this destination.`,
+      { remove_keyboard: true }
+    );
+    return;
+  }
+
+  const saved = await Repository.getSharingDestination(env);
   await TelegramAPI.sendMessage(
     env,
     adminChatId,
-    `✅ <b>Sharing Destination Linked</b>\n\n` +
-      `• 🎯 <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
-      `• 🏷 <b>Type:</b> <code>${escapeHtml(chatType)}</code>\n` +
-      `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(sharedId)}</code>\n` +
-      (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
-      `\nAll future broadcasts will automatically mirror to this destination.`,
-    { remove_keyboard: true }
+    buildConfigPanelText(saved),
+    getConfigInlineKeyboard(true)
+  );
+}
+
+export async function handleChatShared(
+  env: Env,
+  adminChatId: number,
+  chatShared: TgChatShared
+): Promise<void> {
+  await linkSharingDestinationById(
+    env,
+    adminChatId,
+    String(chatShared.chat_id),
+    chatShared.title,
+    chatShared.username,
+    true
   );
 }
 

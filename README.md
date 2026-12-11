@@ -169,7 +169,7 @@ Add the bot as an **admin** of your source channel (or group) so it can read and
 | `/insights` | Audience and engagement analytics |
 | `/userlist` | Subscriber directory and pending requests |
 | `/remove <id \| @username>` | Two-step confirmed subscriber removal |
-| `/config` | Set or clear the optional sharing group/channel destination |
+| `/config [<id> \| clear]` | Set or clear the optional sharing group/channel destination |
 | `/reload` | Re-sync source channel info and admin list |
 
 ## Free-tier design notes

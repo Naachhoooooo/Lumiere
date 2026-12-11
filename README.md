@@ -77,7 +77,6 @@ flowchart LR
 
 ```
 Lumiere/
-├── .agents/rules/               # Deployment & migration rules
 ├── AGENTS.md                    # Free-tier invariants & coding rules
 ├── migrations/                  # D1 schema + indexes (idempotent, non-destructive)
 ├── scripts/

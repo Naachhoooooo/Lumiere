@@ -15,7 +15,8 @@ dist/
 *.sql
 !migrations/*.sql
 
-# Generated Wrangler / editor artifacts
+# Generated Wrangler / editor / local agent artifacts
+.agents/
 .DS_Store
 Thumbs.db
 *.log

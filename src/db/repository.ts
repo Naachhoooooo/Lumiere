@@ -2,7 +2,7 @@
 // LUMIERE V12.1 — CLOUDFLARE D1 REPOSITORY (Indexed, Batched, Write-Hygiene)
 // ============================================================================
 
-import { CONFIG } from '../config';
+import { CONFIG, formatTelegramHandle } from '../config';
 import { getCreds, type Env } from '../env';
 import type { TgChat, TgUser } from '../types/telegram';
 import { TelegramAPI } from '../telegram/client';
@@ -131,12 +131,6 @@ function rowToSubscriber(row: Record<string, unknown> | null): SubscriberRecord 
   };
 }
 
-function formatTelegramUsername(username: string | undefined): string {
-  if (!username) return '';
-  const clean = username.trim().replace(/^@+/, '');
-  return clean ? `@${clean}` : '';
-}
-
 export const Repository = {
   /**
    * Debounced activity recording + live profile/username sync:
@@ -150,7 +144,7 @@ export const Repository = {
     const isPrem = fromObj.is_premium ? 1 : 0;
     const firstName = fromObj.first_name || '';
     const lastName = fromObj.last_name || '';
-    const username = formatTelegramUsername(fromObj.username);
+    const username = formatTelegramHandle(fromObj.username);
 
     try {
       await env.DB.prepare(
@@ -220,7 +214,7 @@ export const Repository = {
       ).bind(
         user.first_name || '',
         user.last_name || '',
-        formatTelegramUsername(user.username),
+        formatTelegramHandle(user.username),
         user.is_premium ? 1 : 0,
         now,
         now,

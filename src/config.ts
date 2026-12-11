@@ -137,6 +137,20 @@ export function escapeHtml(str: string | null | undefined): string {
     .replace(/>/g, '&gt;');
 }
 
+export function formatDisplayName(
+  firstName: string | null | undefined,
+  lastName?: string | null | undefined,
+  fallback = 'User'
+): string {
+  return `${firstName || ''} ${lastName || ''}`.trim() || fallback;
+}
+
+export function formatTelegramHandle(username: string | null | undefined): string {
+  if (!username) return '';
+  const clean = username.trim().replace(/^@+/, '');
+  return clean ? `@${clean}` : '';
+}
+
 /**
  * Constant-time string comparison using SHA-256 digests so differing lengths
  * never leak timing info or throw RangeError in crypto.subtle.timingSafeEqual.

@@ -2,9 +2,9 @@
 // LUMIERE V12.1 — ADMIN COMMAND HANDLERS
 // ============================================================================
 
-import { CONFIG, escapeHtml, formatTimeAgo } from '../config';
+import { CONFIG, escapeHtml, formatDisplayName, formatTelegramHandle, formatTimeAgo } from '../config';
 import { getCreds, type Env } from '../env';
-import { Repository } from '../db/repository';
+import { Repository, type SubscriberRecord } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
 import {
   buildActiveJobText,
@@ -60,8 +60,8 @@ export async function handleAdminMessage(
     for (const adminId of ADMIN_IDS) {
       const chat = await TelegramAPI.getChat(env, adminId);
       if (chat) {
-        const name = `${chat.first_name || ''} ${chat.last_name || ''}`.trim() || 'Unknown';
-        const username = chat.username ? `@${chat.username}` : 'N/A';
+        const name = formatDisplayName(chat.first_name, chat.last_name, 'Unknown');
+        const username = formatTelegramHandle(chat.username) || 'N/A';
         modLines.push(`${escapeHtml(name)} - <code>${adminId}</code> - ${escapeHtml(username)}`);
       } else {
         modLines.push(`<code>${adminId}</code> - N/A`);
@@ -233,7 +233,7 @@ export async function executeUserListCommand(env: Env, adminChatId: number): Pro
       `\n\n⏳ <b>Pending Requests:</b>\n` +
       dir.pendingPreview
         .map((u) => {
-          const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || 'User';
+          const fullName = formatDisplayName(u.firstName, u.lastName);
           return `• <code>${u.id}</code> — ${escapeHtml(fullName)} (${escapeHtml(u.username || 'N/A')})`;
         })
         .join('\n');
@@ -244,6 +244,29 @@ export async function executeUserListCommand(env: Env, adminChatId: number): Pro
   }
 
   await TelegramAPI.sendMessage(env, adminChatId, text);
+}
+
+async function sendRemovePromptOrBlocked(
+  env: Env,
+  adminChatId: number,
+  user: SubscriberRecord,
+  adminIds: number[]
+): Promise<void> {
+  if (adminIds.includes(user.id)) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${user.id}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed via <code>/remove</code>.`
+    );
+    return;
+  }
+
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    buildRemoveConfirmText(user),
+    buildRemoveConfirmKeyboard(user.id)
+  );
 }
 
 /**
@@ -293,17 +316,12 @@ async function executeRemoveCommand(
       return;
     }
 
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      buildRemoveConfirmText(user),
-      buildRemoveConfirmKeyboard(user.id)
-    );
+    await sendRemovePromptOrBlocked(env, adminChatId, user, ADMIN_IDS);
     return;
   }
 
   // Handle lookup (@username or bare username, case-insensitive)
-  const displayHandle = `@${rawArg.replace(/^@+/, '')}`;
+  const displayHandle = formatTelegramHandle(rawArg);
   const matches = await Repository.findUsersByUsername(env, rawArg);
 
   if (matches.length === 0) {
@@ -318,22 +336,7 @@ async function executeRemoveCommand(
   }
 
   if (matches.length === 1) {
-    const user = matches[0]!;
-    if (ADMIN_IDS.includes(user.id)) {
-      await TelegramAPI.sendMessage(
-        env,
-        adminChatId,
-        `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${user.id}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed via <code>/remove</code>.`
-      );
-      return;
-    }
-
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      buildRemoveConfirmText(user),
-      buildRemoveConfirmKeyboard(user.id)
-    );
+    await sendRemovePromptOrBlocked(env, adminChatId, matches[0]!, ADMIN_IDS);
     return;
   }
 

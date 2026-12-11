@@ -3,10 +3,10 @@
 // ============================================================================
 
 import { escapeHtml } from '../config';
-import { getCreds, type Env } from '../env';
+import type { Env } from '../env';
 import type { TgChatMemberUpdated, TgMessageReactionUpdated } from '../types/telegram';
 import { Repository } from '../db/repository';
-import { TelegramAPI } from '../telegram/client';
+import { broadcastToAdmins } from '../telegram/ui';
 
 export async function handleMessageReaction(
   env: Env,
@@ -46,7 +46,6 @@ export async function handleBotChatMemberUpdate(
 
   if (!wasOut || !isIn) return;
 
-  const { ADMIN_IDS } = getCreds(env);
   const chatTitle = myChatMember.chat.title || 'Unnamed Group/Channel';
   const chatId = String(myChatMember.chat.id);
 
@@ -55,7 +54,5 @@ export async function handleBotChatMemberUpdate(
     `<b>Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
     `<b>ID:</b> <code>${escapeHtml(chatId)}</code>`;
 
-  for (const adminId of ADMIN_IDS) {
-    await TelegramAPI.sendMessage(env, adminId, announcement);
-  }
+  await broadcastToAdmins(env, announcement);
 }

@@ -2,7 +2,13 @@
 // LUMIERE V12.1 — UI BUILDERS & ADMIN PANEL SYNC
 // ============================================================================
 
-import { CONFIG, escapeHtml, formatRemainingTime, getFormattedIST } from '../config';
+import {
+  CONFIG,
+  escapeHtml,
+  formatDisplayName,
+  formatRemainingTime,
+  getFormattedIST,
+} from '../config';
 import { getCreds, type Env } from '../env';
 import type { InlineKeyboardMarkup } from '../types/telegram';
 import type { SubscriberRecord } from '../db/repository';
@@ -37,6 +43,36 @@ export interface ActiveJobSnapshot {
   status: string;
   startedAt: number;
   queuedJobsCount: number;
+}
+
+/**
+ * Sends a message to all (or up to `maxAdmins`) configured moderators in
+ * socket-safe concurrent batches (`<= CONFIG.USER_CONCURRENCY`).
+ */
+export async function broadcastToAdmins(
+  env: Env,
+  text: string,
+  replyMarkup: InlineKeyboardMarkup | null = null,
+  maxAdmins?: number
+): Promise<PanelMessageRef[]> {
+  const { ADMIN_IDS } = getCreds(env);
+  const targets = maxAdmins !== undefined ? ADMIN_IDS.slice(0, maxAdmins) : ADMIN_IDS;
+  const sentRefs: PanelMessageRef[] = [];
+
+  for (let i = 0; i < targets.length; i += CONFIG.USER_CONCURRENCY) {
+    const batch = targets.slice(i, i + CONFIG.USER_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (adminId) => {
+        const res = await TelegramAPI.sendMessage(env, adminId, text, replyMarkup);
+        return res?.message_id ? { adminId, messageId: res.message_id } : null;
+      })
+    );
+    for (const ref of results) {
+      if (ref) sentRefs.push(ref);
+    }
+  }
+
+  return sentRefs;
 }
 
 export function getQueueControlKeyboard(): InlineKeyboardMarkup {
@@ -80,28 +116,11 @@ export function buildActiveJobText(job: ActiveJobSnapshot): string {
   );
 }
 
-export async function sendInitialQueuePanels(
+export function sendInitialQueuePanels(
   env: Env,
   snapshot: QueueStatusSnapshot
 ): Promise<PanelMessageRef[]> {
-  const { ADMIN_IDS } = getCreds(env);
-  const text = buildQueuePanelText(snapshot);
-  const keyboard = getQueueControlKeyboard();
-  const panelMessages: PanelMessageRef[] = [];
-
-  for (let i = 0; i < ADMIN_IDS.length; i += CONFIG.USER_CONCURRENCY) {
-    const batch = ADMIN_IDS.slice(i, i + CONFIG.USER_CONCURRENCY);
-    const results = await Promise.all(
-      batch.map(async (adminId) => {
-        const res = await TelegramAPI.sendMessage(env, adminId, text, keyboard);
-        return res?.message_id ? { adminId, messageId: res.message_id } : null;
-      })
-    );
-    for (const item of results) {
-      if (item) panelMessages.push(item);
-    }
-  }
-  return panelMessages;
+  return broadcastToAdmins(env, buildQueuePanelText(snapshot), getQueueControlKeyboard());
 }
 
 export async function syncQueuePanelsAcrossAdmins(
@@ -111,15 +130,18 @@ export async function syncQueuePanelsAcrossAdmins(
   replyMarkup: InlineKeyboardMarkup | null = null
 ): Promise<void> {
   if (!panelMessages || panelMessages.length === 0) return;
-  await Promise.all(
-    panelMessages.map((panel) =>
-      TelegramAPI.editMessageText(env, panel.adminId, panel.messageId, text, replyMarkup)
-    )
-  );
+  for (let i = 0; i < panelMessages.length; i += CONFIG.USER_CONCURRENCY) {
+    const batch = panelMessages.slice(i, i + CONFIG.USER_CONCURRENCY);
+    await Promise.all(
+      batch.map((panel) =>
+        TelegramAPI.editMessageText(env, panel.adminId, panel.messageId, text, replyMarkup)
+      )
+    );
+  }
 }
 
 export function buildProcessedSubscriberCardText(user: SubscriberRecord): string {
-  const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'User';
+  const fullName = formatDisplayName(user.firstName, user.lastName);
   const requestedDisplay = user.requestedAt ? getFormattedIST(new Date(user.requestedAt)) : '—';
   const title = user.status === 'APPROVED' ? '✅ Subscriber Approved' : '❌ Subscriber Declined';
   return (
@@ -144,7 +166,7 @@ export function buildProcessedSubscriberCardKeyboard(user: SubscriberRecord): In
 // ----------------------------------------------------------------------------
 
 export function buildRemoveConfirmText(user: SubscriberRecord): string {
-  const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'User';
+  const fullName = formatDisplayName(user.firstName, user.lastName);
   const joinedTs = user.approvedAt || user.requestedAt;
   const joinedDisplay = joinedTs ? getFormattedIST(new Date(joinedTs)) : '—';
   return (
@@ -176,7 +198,7 @@ export function buildRemoveReceiptText(
   removedByDisplay: string,
   removedAtMs: number
 ): string {
-  const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'User';
+  const fullName = formatDisplayName(user.firstName, user.lastName);
   return (
     `🗑 <b>Subscriber Removed</b>\n\n` +
     `• 👤 <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
@@ -193,7 +215,7 @@ export function buildRemoveMultiMatchText(
   matches: SubscriberRecord[]
 ): string {
   const lines = matches.map((u) => {
-    const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim() || 'User';
+    const fullName = formatDisplayName(u.firstName, u.lastName);
     return `• <code>${u.id}</code> — ${escapeHtml(fullName)} (<code>${u.status}</code> · ${u.totalDeliveries} 📦)`;
   });
   return (

@@ -3,8 +3,16 @@ import assert from 'node:assert/strict';
 import { timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
 import worker from '../src/index';
 import { buildAlbumAwareChunks } from '../src/do/chunker';
-import { VERSION, escapeHtml, getPreviousMonthWindowIST, timingSafeStringEqual } from '../src/config';
+import {
+  VERSION,
+  escapeHtml,
+  formatDisplayName,
+  formatTelegramHandle,
+  getPreviousMonthWindowIST,
+  timingSafeStringEqual,
+} from '../src/config';
 import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
+import { routeTelegramUpdate } from '../src/handlers/router';
 import type { Env } from '../src/env';
 
 // Node.js lacks Cloudflare Workers' `crypto.subtle.timingSafeEqual` extension; shim it for unit tests.
@@ -80,6 +88,13 @@ describe('config helpers', () => {
 
   it('escapes HTML entities', () => {
     assert.equal(escapeHtml('<script>a & b</script>'), '&lt;script&gt;a &amp; b&lt;/script&gt;');
+  });
+
+  it('formats display names and Telegram handles consistently', () => {
+    assert.equal(formatDisplayName('Jane', 'Doe'), 'Jane Doe');
+    assert.equal(formatDisplayName('', '', 'Moderator'), 'Moderator');
+    assert.equal(formatTelegramHandle('@@rohan_m '), '@rohan_m');
+    assert.equal(formatTelegramHandle(''), '');
   });
 });
 
@@ -168,5 +183,81 @@ describe('Worker entrypoint HTTP & auth boundaries', () => {
   it('returns 404 on unknown routes', async () => {
     const res = await worker.fetch(new Request('https://example.com/unknown'), baseEnv, dummyCtx);
     assert.equal(res.status, 404);
+  });
+});
+
+describe('Group source authorization', () => {
+  const dummyCtx = {
+    waitUntil() {},
+    passThroughOnException() {},
+  } as unknown as ExecutionContext;
+
+  function makeGroupEnv(enqueued: number[]) {
+    const mockDb = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            return {
+              source_id: '-100999',
+              source_title: 'Source Group',
+              source_type: 'supergroup',
+            };
+          },
+          async run() {
+            return { meta: { changes: 0 } };
+          },
+        };
+      },
+    };
+    const mockBroadcaster = {
+      idFromName: () => 'global',
+      get: () => ({
+        async enqueuePost(_src: string, _title: string, msgId: number) {
+          enqueued.push(msgId);
+          return { duplicate: false, firstMessage: true, itemCount: 1 };
+        },
+      }),
+    };
+    return {
+      BOT_TOKEN: 'test-token',
+      WEBHOOK_SECRET: 'super_secret_token_123',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: mockDb,
+      BROADCASTER: mockBroadcaster,
+    } as unknown as Env;
+  }
+
+  it('ignores non-admin messages in a group source chat', async () => {
+    const enqueued: number[] = [];
+    const env = makeGroupEnv(enqueued);
+    await routeTelegramUpdate(env, dummyCtx, {
+      update_id: 1,
+      message: {
+        message_id: 55,
+        from: { id: 9999, first_name: 'RandomMember' },
+        chat: { id: -100999, type: 'supergroup', title: 'Source Group' },
+        text: 'hello',
+      },
+    });
+    assert.deepEqual(enqueued, []);
+  });
+
+  it('enqueues admin messages in a group source chat', async () => {
+    const enqueued: number[] = [];
+    const env = makeGroupEnv(enqueued);
+    await routeTelegramUpdate(env, dummyCtx, {
+      update_id: 2,
+      message: {
+        message_id: 56,
+        from: { id: 1001, first_name: 'Admin' },
+        chat: { id: -100999, type: 'supergroup', title: 'Source Group' },
+        text: 'release drop',
+      },
+    });
+    assert.deepEqual(enqueued, [56]);
   });
 });

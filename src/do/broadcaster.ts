@@ -1015,11 +1015,11 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     const reached = Math.max(0, Number(freshJob.total_subscribers) - Number(freshJob.blocked_count));
     const summary =
       `✅ <b>Broadcast Complete</b>\n\n` +
-      `• 📦 <b>Items Processed:</b> <code>${freshJob.total_items} / ${freshJob.total_items}</code>\n` +
-      `• 👥 <b>Subscribers Reached:</b> <code>${reached}</code>\n` +
-      `• 📬 <b>Total Deliveries:</b> <code>${freshJob.sent_count}</code>\n` +
-      `• ⚠️ <b>Failed / Blocked:</b> <code>${freshJob.failed_count}</code> (${freshJob.blocked_count} blocked)\n` +
-      `• ⏱ <b>Elapsed Time:</b> <code>${elapsedDisplay}s</code>`;
+      `• <b>Items:</b> <code>${freshJob.total_items} / ${freshJob.total_items}</code>\n` +
+      `• <b>Reached:</b> <code>${reached}</code>\n` +
+      `• <b>Delivered:</b> <code>${freshJob.sent_count}</code>\n` +
+      `• <b>Failed / Blocked:</b> <code>${freshJob.failed_count}</code> (${freshJob.blocked_count} blocked)\n` +
+      `• <b>Elapsed:</b> <code>${elapsedDisplay}s</code>`;
 
     await broadcastToAdmins(this.env, summary);
     await this.scheduleNextAlarm(500);

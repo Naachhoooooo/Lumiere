@@ -19,7 +19,7 @@ import {
   buildRemoveMultiMatchText,
   buildUserListText,
   getAdminControlPanelKeyboard,
-  getConfigPickerKeyboard,
+  getConfigInlineKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
@@ -49,8 +49,7 @@ export async function buildReloadSnapshotText(env: Env): Promise<string> {
   return (
     `🔄 <b>Credentials Synced</b>\n\n` +
     `<b>Moderators</b>\n${modLines.join('\n')}\n\n` +
-    `📡 <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
-    `🆔 <b>Source ID:</b> <code>${escapeHtml(sourceInfo.sourceId)}</code>`
+    `• <b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code> (<code>${escapeHtml(sourceInfo.sourceId)}</code>)`
   );
 }
 
@@ -64,11 +63,14 @@ export async function handleAdminMessage(
   const cmd = rawCmd.startsWith('/') ? rawCmd.split('@')[0]!.toLowerCase() : '';
 
   if (cmd === '/start' || cmd === '/help') {
-    const sourceInfo = await Repository.ensureSourceSynced(env, null, false);
+    const [sourceInfo, dest] = await Promise.all([
+      Repository.ensureSourceSynced(env, null, false),
+      Repository.getSharingDestination(env),
+    ]);
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      buildAdminControlPanelText(sourceInfo),
+      buildAdminControlPanelText(sourceInfo, dest),
       getAdminControlPanelKeyboard()
     );
     return;
@@ -100,27 +102,35 @@ export async function handleAdminMessage(
   }
 
   if (cmd === '/config') {
-    const subArg = (parts[1] || '').trim().toLowerCase();
-    if (subArg === 'clear' || subArg === 'remove') {
+    const subArg = (parts[1] || '').trim();
+    const lowerArg = subArg.toLowerCase();
+
+    if (!subArg) {
+      await executeConfigCommand(env, chatId);
+      return;
+    }
+
+    if (lowerArg === 'clear' || lowerArg === 'remove') {
       await clearSharingDestinationAndReply(env, chatId);
       return;
     }
-    await executeConfigCommand(env, chatId);
-    return;
-  }
 
-  if (text === '🗑 Remove Destination') {
-    await clearSharingDestinationAndReply(env, chatId);
-    return;
-  }
+    if (/^-?\d{5,20}$/.test(subArg)) {
+      await linkSharingDestinationById(env, chatId, subArg, undefined, undefined, false);
+      return;
+    }
 
-  if (text === '✖️ Close Config') {
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `✖️ <b>Config Closed</b>`,
-      { remove_keyboard: true }
+      `ℹ️ <b>Usage:</b> <code>/config</code>, <code>/config &lt;chat_id&gt;</code>, or <code>/config clear</code>\n\n` +
+        `• Example: <code>/config -1001234567890</code>`
     );
+    return;
+  }
+
+  if (text === '✖️ Cancel') {
+    await TelegramAPI.sendMessage(env, chatId, `✖️ <b>Picker Closed</b>`, { remove_keyboard: true });
     return;
   }
 
@@ -131,7 +141,7 @@ export async function handleAdminMessage(
       await TelegramAPI.sendMessage(
         env,
         chatId,
-        `📭 <b>Broadcast Queue Empty</b>\n\nThere are currently no items queued for dispatch.`
+        `📭 <b>Queue Empty</b>\n\nThere are no items queued for dispatch.`
       );
       return;
     }
@@ -146,7 +156,7 @@ export async function handleAdminMessage(
   if (cmd === '/cancel') {
     const stub = getBroadcasterStub(env);
     const { panelMessages, hadActive } = await stub.cancelPendingQueue();
-    const cancelText = `🛑 <b>Broadcast Queue Cancelled</b>\n\nAll pending queued items have been cleared and the dispatch timer has been reset.`;
+    const cancelText = `🛑 <b>Queue Cancelled</b>\n\nPending items cleared and timer reset.`;
     if (hadActive && panelMessages.length > 0) {
       await syncQueuePanelsAcrossAdmins(env, panelMessages, cancelText, null);
     } else {
@@ -158,26 +168,20 @@ export async function handleAdminMessage(
   if (cmd === '/abort') {
     const stub = getBroadcasterStub(env);
     const { abortedCount } = await stub.abortRunningJobs();
-    if (abortedCount === 0) {
-      await TelegramAPI.sendMessage(
-        env,
-        chatId,
-        `ℹ️ <b>No Active Jobs</b>\n\nThere is no running or queued broadcast job to abort.`
-      );
-    } else {
-      await TelegramAPI.sendMessage(
-        env,
-        chatId,
-        `🛑 <b>Broadcast Aborted</b>\n\nHalted <code>${abortedCount}</code> active/queued broadcast job(s) and cleared pending retries.`
-      );
-    }
+    await TelegramAPI.sendMessage(
+      env,
+      chatId,
+      abortedCount === 0
+        ? `ℹ️ <b>No Active Jobs</b>\n\nNothing is currently dispatching.`
+        : `🛑 <b>Broadcast Aborted</b>\n\nHalted <code>${abortedCount}</code> job(s) and cleared retries.`
+    );
     return;
   }
 
   await TelegramAPI.sendMessage(
     env,
     chatId,
-    `💡 Forward or send media files here to start a broadcast queue, or send <code>/help</code> for commands.`
+    `💡 Forward or send media here to queue a broadcast, or send <code>/help</code>.`
   );
 }
 
@@ -187,7 +191,7 @@ export async function executeConfigCommand(env: Env, adminChatId: number): Promi
     env,
     adminChatId,
     buildConfigPanelText(dest),
-    getConfigPickerKeyboard(Boolean(dest))
+    getConfigInlineKeyboard(Boolean(dest))
   );
 }
 
@@ -197,9 +201,82 @@ async function clearSharingDestinationAndReply(env: Env, adminChatId: number): P
     env,
     adminChatId,
     removed
-      ? `🗑 <b>Sharing Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
-      : `ℹ️ <b>No Destination Configured</b>\n\nNo sharing group or channel was linked.`,
+      ? `🗑 <b>Sharing Destination Removed</b>\n\nBroadcasts will deliver only to approved subscribers.`
+      : `ℹ️ <b>No Destination Set</b>\n\nNo sharing group or channel was linked.`,
     { remove_keyboard: true }
+  );
+}
+
+async function linkSharingDestinationById(
+  env: Env,
+  adminChatId: number,
+  targetId: string,
+  fallbackTitle?: string,
+  fallbackUsername?: string,
+  removeReplyKeyboard = true
+): Promise<void> {
+  const { SOURCE_ID } = getCreds(env);
+  const cleanupMarkup = removeReplyKeyboard ? ({ remove_keyboard: true } as const) : null;
+
+  if (Number(targetId) >= 0) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Invalid Chat ID</b>\n\nGroup and channel IDs must be negative (for example <code>-1001234567890</code>).`,
+      cleanupMarkup
+    );
+    return;
+  }
+
+  if (SOURCE_ID && targetId === SOURCE_ID) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Invalid Destination</b>\n\nYour Source Channel/Group (<code>${escapeHtml(targetId)}</code>) cannot also be the sharing destination.`,
+      cleanupMarkup
+    );
+    return;
+  }
+
+  const chatInfo = await TelegramAPI.getChat(env, targetId);
+  if (!chatInfo || chatInfo.type === 'private') {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `⚠️ <b>Cannot Access Chat</b>\n\nMake sure the bot is a member of <code>${escapeHtml(targetId)}</code> (or admin with post permission for channels), then try again.`,
+      cleanupMarkup
+    );
+    return;
+  }
+
+  const chatTitle = chatInfo.title || fallbackTitle || 'Sharing Destination';
+  const chatType = chatInfo.type || 'unknown';
+  const chatUsername = formatTelegramHandle(chatInfo.username || fallbackUsername);
+
+  await Repository.setSharingDestination(env, {
+    chatId: targetId,
+    chatTitle,
+    chatType,
+    chatUsername,
+    configuredById: adminChatId,
+  });
+
+  if (removeReplyKeyboard) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `✅ <b>Destination Linked</b>\n\n• <b>Chat:</b> <code>${escapeHtml(chatTitle)}</code> (<code>${escapeHtml(chatType)}</code>)\n• <b>ID:</b> <code>${escapeHtml(targetId)}</code>`,
+      { remove_keyboard: true }
+    );
+    return;
+  }
+
+  const saved = await Repository.getSharingDestination(env);
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    buildConfigPanelText(saved),
+    getConfigInlineKeyboard(true)
   );
 }
 
@@ -208,52 +285,13 @@ export async function handleChatShared(
   adminChatId: number,
   chatShared: TgChatShared
 ): Promise<void> {
-  const { SOURCE_ID } = getCreds(env);
-  const sharedId = String(chatShared.chat_id);
-
-  if (SOURCE_ID && sharedId === SOURCE_ID) {
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      `⚠️ <b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(sharedId)}</code>) as the sharing destination.`,
-      { remove_keyboard: true }
-    );
-    return;
-  }
-
-  const chatInfo = await TelegramAPI.getChat(env, sharedId);
-  if (!chatInfo) {
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      `⚠️ <b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot was added to <code>${escapeHtml(sharedId)}</code> with permission to post, then run <code>/config</code> again.`,
-      { remove_keyboard: true }
-    );
-    return;
-  }
-
-  const chatTitle = chatInfo.title || chatShared.title || 'Sharing Destination';
-  const chatType = chatInfo.type || 'unknown';
-  const chatUsername = formatTelegramHandle(chatInfo.username || chatShared.username);
-
-  await Repository.setSharingDestination(env, {
-    chatId: sharedId,
-    chatTitle,
-    chatType,
-    chatUsername,
-    configuredById: adminChatId,
-  });
-
-  await TelegramAPI.sendMessage(
+  await linkSharingDestinationById(
     env,
     adminChatId,
-    `✅ <b>Sharing Destination Linked</b>\n\n` +
-      `• 🎯 <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
-      `• 🏷 <b>Type:</b> <code>${escapeHtml(chatType)}</code>\n` +
-      `• 🆔 <b>Chat ID:</b> <code>${escapeHtml(sharedId)}</code>\n` +
-      (chatUsername ? `• 🔖 <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
-      `\nAll future broadcasts will automatically mirror to this destination.`,
-    { remove_keyboard: true }
+    String(chatShared.chat_id),
+    chatShared.title,
+    chatShared.username,
+    true
   );
 }
 
@@ -261,11 +299,7 @@ export async function executeStatusCommand(env: Env, adminChatId: number): Promi
   const { queue, activeJob } = await getBroadcasterStub(env).getStatus();
 
   if (!queue.active && !activeJob) {
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      `📭 <b>Queue Status:</b> Idle (0 items queued).`
-    );
+    await TelegramAPI.sendMessage(env, adminChatId, `📭 <b>Queue Status:</b> Idle`);
     return;
   }
 
@@ -308,7 +342,7 @@ async function sendRemovePromptOrBlocked(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${user.id}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed via <code>/remove</code>.`
+      `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${user.id}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed.`
     );
     return;
   }
@@ -340,9 +374,7 @@ async function executeRemoveCommand(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `ℹ️ <b>Usage:</b> <code>/remove &lt;telegram-id | @username&gt;</code>\n\n` +
-        `• <b>By ID:</b> <code>/remove 612345678</code>\n` +
-        `• <b>By Handle:</b> <code>/remove @rohan_m</code>`
+      `ℹ️ <b>Usage:</b> <code>/remove &lt;id | @username&gt;</code>`
     );
     return;
   }
@@ -353,7 +385,7 @@ async function executeRemoveCommand(
       await TelegramAPI.sendMessage(
         env,
         adminChatId,
-        `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${targetId}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed via <code>/remove</code>.`
+        `🛡 <b>Action Blocked</b>\n\nTelegram ID <code>${targetId}</code> belongs to an active Moderator (<code>ADMIN_IDS</code>) and cannot be removed.`
       );
       return;
     }
@@ -363,7 +395,7 @@ async function executeRemoveCommand(
       await TelegramAPI.sendMessage(
         env,
         adminChatId,
-        `🔍 <b>Subscriber Not Found</b>\n\nNo record matched Telegram ID <code>${targetId}</code>.`
+        `🔍 <b>Not Found</b>\n\nNo subscriber matched ID <code>${targetId}</code>.`
       );
       return;
     }
@@ -379,9 +411,7 @@ async function executeRemoveCommand(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `🔍 <b>Subscriber Not Found</b>\n\n` +
-        `No record matched <code>${escapeHtml(displayHandle)}</code>.\n` +
-        `<i>If they recently changed their username without interacting with the bot, remove them using their numeric ID from your latest monthly .sql backup.</i>`
+      `🔍 <b>Not Found</b>\n\nNo subscriber matched <code>${escapeHtml(displayHandle)}</code>.`
     );
     return;
   }

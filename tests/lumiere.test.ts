@@ -331,8 +331,10 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     const kb = getConfigPickerKeyboard(true);
     const row1 = kb.keyboard[0]!;
     assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
+    assert.equal(row1[0]?.request_chat?.user_administrator_rights?.can_manage_chat, true);
     assert.equal(row1[0]?.request_chat?.bot_administrator_rights?.can_manage_chat, true);
     assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
+    assert.equal(row1[1]?.request_chat?.user_administrator_rights?.can_post_messages, true);
     assert.equal(row1[1]?.request_chat?.bot_administrator_rights?.can_post_messages, true);
     assert.equal(kb.keyboard[1]?.[0]?.text, '🗑 Remove Destination');
   });

@@ -134,7 +134,7 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
   };
 }
 
-const BASE_BOT_ADMIN_RIGHTS: ChatAdministratorRights = {
+const GROUP_ADMIN_RIGHTS: ChatAdministratorRights = {
   is_anonymous: false,
   can_manage_chat: true,
   can_delete_messages: false,
@@ -146,6 +146,11 @@ const BASE_BOT_ADMIN_RIGHTS: ChatAdministratorRights = {
   can_post_stories: false,
   can_edit_stories: false,
   can_delete_stories: false,
+};
+
+const CHANNEL_ADMIN_RIGHTS: ChatAdministratorRights = {
+  ...GROUP_ADMIN_RIGHTS,
+  can_post_messages: true,
 };
 
 export const CONFIG_CHAT_REQUEST_IDS = {
@@ -185,7 +190,8 @@ export function getConfigPickerKeyboard(hasDestination: boolean): ReplyKeyboardM
             chat_is_channel: false,
             request_title: true,
             request_username: true,
-            bot_administrator_rights: BASE_BOT_ADMIN_RIGHTS,
+            user_administrator_rights: GROUP_ADMIN_RIGHTS,
+            bot_administrator_rights: GROUP_ADMIN_RIGHTS,
           },
         },
         {
@@ -195,10 +201,8 @@ export function getConfigPickerKeyboard(hasDestination: boolean): ReplyKeyboardM
             chat_is_channel: true,
             request_title: true,
             request_username: true,
-            bot_administrator_rights: {
-              ...BASE_BOT_ADMIN_RIGHTS,
-              can_post_messages: true,
-            },
+            user_administrator_rights: CHANNEL_ADMIN_RIGHTS,
+            bot_administrator_rights: CHANNEL_ADMIN_RIGHTS,
           },
         },
       ],

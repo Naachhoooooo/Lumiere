@@ -15,7 +15,12 @@ import {
   getPreviousMonthWindowIST,
   timingSafeStringEqual,
 } from '../src/config';
-import { Repository, type SharingDestinationRecord } from '../src/db/repository';
+import {
+  Repository,
+  type KnownChatRecord,
+  type SharingDestinationRecord,
+} from '../src/db/repository';
+import { extractForwardedChatOrigin } from '../src/handlers/admin';
 import {
   buildD1BackupSql,
   buildMonthlyReportMessage,
@@ -23,16 +28,19 @@ import {
 } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
 import {
+  buildAutoLinkedMirrorText,
   buildBroadcastCompletionText,
   buildCapacityProgressLine,
+  buildForwardCapturePromptText,
   buildInsightsText,
+  buildMirrorSelectorKeyboard,
+  buildMirrorSelectorText,
   buildMirrorSettingsText,
   buildProgressBar,
   buildSubscriberRequestCardText,
   buildUserbaseText,
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
-  getConfigPickerKeyboard,
 } from '../src/telegram/ui';
 import type { Env } from '../src/env';
 
@@ -349,10 +357,10 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     );
   });
 
-  it('builds Mirror Settings inline controls with Pause/Resume and admin-free picker', () => {
+  it('builds pure inline Mirror Settings and Destination Selector controls without reply keyboards', () => {
     const inlineNoDest = getConfigInlineKeyboard(null);
     assert.equal(inlineNoDest.inline_keyboard.length, 1);
-    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.text, 'Select Mirror Destination');
+    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.text, 'Select Destination');
     assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.callback_data, 'cfg_select');
 
     const activeDest: SharingDestinationRecord = {
@@ -390,14 +398,201 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     assert.ok(settingsHtml.includes('8/8 items'));
     assert.ok(settingsHtml.includes('84'));
 
-    const kb = getConfigPickerKeyboard();
-    const row1 = kb.keyboard[0]!;
-    assert.equal(row1[0]?.text, 'Select Mirror Group');
-    assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
-    assert.equal(row1[0]?.request_chat?.bot_administrator_rights, undefined);
-    assert.equal(row1[1]?.text, 'Select Mirror Channel');
-    assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
-    assert.equal(kb.keyboard[1]?.[0]?.text, 'Cancel');
+    const chats: KnownChatRecord[] = [
+      {
+        chatId: '-100555',
+        chatTitle: 'Archive Channel',
+        chatType: 'channel',
+        chatUsername: '@archive_ch',
+        updatedAt: Date.UTC(2026, 11, 12, 11, 0, 0),
+      },
+      {
+        chatId: '-100666',
+        chatTitle: 'VIP Backup Group',
+        chatType: 'supergroup',
+        chatUsername: '',
+        updatedAt: Date.UTC(2026, 11, 12, 10, 0, 0),
+      },
+    ];
+
+    const selectorText = buildMirrorSelectorText(chats, activeDest, 0);
+    assert.ok(selectorText.includes('Select Mirror Destination'));
+    assert.ok(selectorText.includes('Tracked Chats:</b> <code>2</code>'));
+    assert.ok(selectorText.includes('Archive Channel'));
+
+    const selectorKb = buildMirrorSelectorKeyboard(chats, activeDest.chatId, 'LumiereMediaBot', 0);
+    assert.equal(selectorKb.inline_keyboard[0]?.[0]?.text, 'Channel · Archive Channel (Active)');
+    assert.equal(selectorKb.inline_keyboard[0]?.[0]?.callback_data, 'cfg_pick_-100555');
+    assert.equal(selectorKb.inline_keyboard[1]?.[0]?.text, 'Group · VIP Backup Group');
+    assert.equal(selectorKb.inline_keyboard[1]?.[0]?.callback_data, 'cfg_pick_-100666');
+    assert.equal(selectorKb.inline_keyboard[2]?.[0]?.text, 'Add to Group');
+    assert.equal(selectorKb.inline_keyboard[2]?.[0]?.url, 'https://t.me/LumiereMediaBot?startgroup=mirror');
+    assert.equal(selectorKb.inline_keyboard[2]?.[1]?.text, 'Add to Channel');
+    assert.equal(
+      selectorKb.inline_keyboard[2]?.[1]?.url,
+      'https://t.me/LumiereMediaBot?startchannel=mirror&admin=post_messages'
+    );
+    assert.equal(selectorKb.inline_keyboard[3]?.[0]?.text, 'Forward Channel Post');
+    assert.equal(selectorKb.inline_keyboard[3]?.[0]?.callback_data, 'cfg_fwd');
+    assert.equal(selectorKb.inline_keyboard[3]?.[1]?.text, 'Refresh');
+    assert.equal(selectorKb.inline_keyboard[4]?.[0]?.text, 'Back');
+
+    const fwdPrompt = buildForwardCapturePromptText();
+    assert.ok(fwdPrompt.includes('3 minutes'));
+    assert.ok(fwdPrompt.includes('not</b> be queued as broadcasts'));
+
+    const autoLinkedText = buildAutoLinkedMirrorText({
+      chatTitle: 'New Releases Mirror',
+      chatType: 'channel',
+      chatId: '-100777',
+      chatUsername: '@new_mirror',
+    });
+    assert.ok(autoLinkedText.includes('Mirror Destination Auto-Linked'));
+    assert.ok(autoLinkedText.includes('New Releases Mirror'));
+  });
+
+  it('auto-links newly joined groups/channels via my_chat_member, skips SOURCE_ID, and prunes on removal', async () => {
+    const savedMirrorIds: string[] = [];
+    const removedKnownIds: string[] = [];
+
+    const env = {
+      BOT_TOKEN: '',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: {
+        prepare(sql: string) {
+          let bound: unknown[] = [];
+          return {
+            bind(...args: unknown[]) {
+              bound = args;
+              return this;
+            },
+            async run() {
+              if (sql.includes('INSERT INTO sharing_destination')) {
+                savedMirrorIds.push(String(bound[0]));
+              }
+              if (sql.includes('DELETE FROM known_chats')) {
+                removedKnownIds.push(String(bound[0]));
+              }
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+
+    // Added to new channel -> auto-links as Mirror Destination
+    await routeTelegramUpdate(env, sharedDummyCtx, {
+      update_id: 20,
+      my_chat_member: {
+        chat: { id: -100777, type: 'channel', title: 'Public Mirror', username: 'pub_mirror' },
+        from: { id: 1001, first_name: 'Admin' },
+        date: 1797020100,
+        old_chat_member: { status: 'left' },
+        new_chat_member: { status: 'administrator' },
+      },
+    });
+
+    // Added to SOURCE_ID -> must NOT auto-link as Mirror Destination
+    await routeTelegramUpdate(env, sharedDummyCtx, {
+      update_id: 21,
+      my_chat_member: {
+        chat: { id: -100999, type: 'channel', title: 'Source Vault' },
+        from: { id: 1001, first_name: 'Admin' },
+        date: 1797020101,
+        old_chat_member: { status: 'left' },
+        new_chat_member: { status: 'administrator' },
+      },
+    });
+
+    // Kicked from channel -> prunes from known_chats
+    await routeTelegramUpdate(env, sharedDummyCtx, {
+      update_id: 22,
+      my_chat_member: {
+        chat: { id: -100777, type: 'channel', title: 'Public Mirror' },
+        from: { id: 1001, first_name: 'Admin' },
+        date: 1797020102,
+        old_chat_member: { status: 'administrator' },
+        new_chat_member: { status: 'kicked' },
+      },
+    });
+
+    assert.deepEqual(savedMirrorIds, ['-100777']);
+    assert.deepEqual(removedKnownIds, ['-100777']);
+  });
+
+  it('intercepts forwarded channel posts during Forward Capture Mode without queueing a broadcast', async () => {
+    assert.equal(
+      extractForwardedChatOrigin({
+        message_id: 1,
+        chat: { id: 1001, type: 'private' },
+        forward_origin: {
+          type: 'channel',
+          chat: { id: -100444, type: 'channel', title: 'Legacy Channel' },
+        },
+      })?.id,
+      -100444
+    );
+    assert.equal(
+      extractForwardedChatOrigin({
+        message_id: 2,
+        chat: { id: 1001, type: 'private' },
+        forward_from_chat: { id: -100445, type: 'supergroup', title: 'Anon Group' },
+      })?.id,
+      -100445
+    );
+
+    const enqueuedBroadcasts: number[] = [];
+    const env = {
+      BOT_TOKEN: '',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: {
+        prepare(sql: string) {
+          return {
+            bind() {
+              return this;
+            },
+            async first() {
+              if (sql.includes('admin_mirror_capture')) {
+                return { expires_at: Date.now() + 60_000 };
+              }
+              return null;
+            },
+            async run() {
+              return { meta: { changes: 1 } };
+            },
+          };
+        },
+      },
+      BROADCASTER: {
+        idFromName: () => 'global',
+        get: () => ({
+          async enqueuePost(_s: string, _t: string, msgId: number) {
+            enqueuedBroadcasts.push(msgId);
+            return { duplicate: false, firstMessage: true, itemCount: 1 };
+          },
+        }),
+      },
+    } as unknown as Env;
+
+    await routeTelegramUpdate(env, sharedDummyCtx, {
+      update_id: 30,
+      message: {
+        message_id: 99,
+        from: { id: 1001, first_name: 'Admin' },
+        chat: { id: 1001, type: 'private' },
+        forward_origin: {
+          type: 'channel',
+          chat: { id: -100444, type: 'channel', title: 'Legacy Channel' },
+        },
+        text: 'Channel post',
+      },
+    });
+
+    assert.deepEqual(enqueuedBroadcasts, []);
   });
 
   it('ignores non-admin chat_shared payloads', async () => {
@@ -632,6 +827,7 @@ describe('1,000-member optimization, hard cap, and mirror delivery reporting', (
         subscribers: [],
         sourceConfig: [],
         sharingDestination: [{ id: 1, chat_id: '-100888', chat_title: 'Vault Mirror', is_enabled: 0 }],
+        knownChats: [{ chat_id: '-100888', chat_title: 'Vault Mirror', chat_type: 'supergroup', chat_username: '', updated_at: 1000 }],
         reviewCards: [],
         broadcastLog: [{ id: 1, source_id: '-1001', reached_subscribers: 500, mirror_status: 'DELIVERED', completed_at: 1000 }],
       },
@@ -639,6 +835,8 @@ describe('1,000-member optimization, hard cap, and mirror delivery reporting', (
       Date.UTC(2026, 11, 1)
     );
     assert.ok(sql.includes('is_enabled INTEGER NOT NULL DEFAULT 1'));
+    assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS known_chats'));
+    assert.ok(sql.includes('INSERT OR REPLACE INTO known_chats'));
     assert.ok(sql.includes('mirror_status TEXT NOT NULL DEFAULT'));
     assert.ok(sql.includes('reached_subscribers INTEGER NOT NULL DEFAULT 0'));
   });

@@ -4,7 +4,16 @@
 
 import { CONFIG, logEvent } from '../config';
 import { getCreds, type Env } from '../env';
-import type { InlineKeyboardMarkup, ReplyMarkup, TgApiResponse, TgChat, TgMessage } from '../types/telegram';
+import type {
+  InlineKeyboardMarkup,
+  ReplyMarkup,
+  TgApiResponse,
+  TgChat,
+  TgMessage,
+  TgUser,
+} from '../types/telegram';
+
+const cachedBotUsernameByToken = new Map<string, string>();
 
 export type CopyMessagesOutcome =
   | { kind: 'ok'; copiedCount: number }
@@ -180,6 +189,24 @@ export const TelegramAPI = {
 
   getChat(env: Env, chatId: number | string): Promise<TgChat | null> {
     return this.call<TgChat>(env, 'getChat', { chat_id: chatId });
+  },
+
+  getMe(env: Env): Promise<TgUser | null> {
+    return this.call<TgUser>(env, 'getMe', {});
+  },
+
+  async getBotUsername(env: Env): Promise<string> {
+    const { BOT_TOKEN } = getCreds(env);
+    if (!BOT_TOKEN) return '';
+    const cached = cachedBotUsernameByToken.get(BOT_TOKEN);
+    if (cached) return cached;
+
+    const me = await this.getMe(env);
+    const clean = (me?.username || '').trim().replace(/^@+/, '');
+    if (clean) {
+      cachedBotUsernameByToken.set(BOT_TOKEN, clean);
+    }
+    return clean;
   },
 
   /**

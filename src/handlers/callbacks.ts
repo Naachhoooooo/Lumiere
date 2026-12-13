@@ -11,13 +11,20 @@ import {
 } from '../config';
 import { getCreds, type Env } from '../env';
 import type { InlineKeyboardMarkup, TgCallbackQuery, TgMessage } from '../types/telegram';
-import { Repository } from '../db/repository';
+import {
+  Repository,
+  type KnownChatRecord,
+  type SharingDestinationRecord,
+} from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
 import {
   broadcastToAdmins,
   buildActiveJobText,
   buildCapacityProgressLine,
   buildConfigPanelText,
+  buildForwardCapturePromptText,
+  buildMirrorSelectorKeyboard,
+  buildMirrorSelectorText,
   buildProcessedSubscriberCardKeyboard,
   buildProcessedSubscriberCardText,
   buildQueuePanelText,
@@ -26,18 +33,20 @@ import {
   buildRemoveReceiptText,
   buildSubscriberRequestCardText,
   getConfigInlineKeyboard,
-  getConfigPickerKeyboard,
+  getForwardCaptureKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
 } from '../telegram/ui';
 import {
+  FORWARD_CAPTURE_TTL_MS,
   buildReloadSnapshotText,
   executeConfigCommand,
   executeInsightsCommand,
   executeStatusCommand,
   executeUserbaseCommand,
   getBroadcasterStub,
+  verifyAndSaveMirrorDestination,
 } from './admin';
 
 function parsePositiveId(data: string, prefix: string): number | null {
@@ -509,18 +518,113 @@ async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<
   }
 }
 
+async function loadMirrorSelectorChats(
+  env: Env,
+  activeDest: SharingDestinationRecord | null
+): Promise<KnownChatRecord[]> {
+  const { SOURCE_ID } = getCreds(env);
+  const tracked = await Repository.listKnownChats(env, SOURCE_ID || undefined);
+  if (
+    activeDest &&
+    (!SOURCE_ID || activeDest.chatId !== SOURCE_ID) &&
+    !tracked.some((c) => c.chatId === activeDest.chatId)
+  ) {
+    return [
+      {
+        chatId: activeDest.chatId,
+        chatTitle: activeDest.chatTitle,
+        chatType: activeDest.chatType,
+        chatUsername: activeDest.chatUsername,
+        updatedAt: activeDest.updatedAt,
+      },
+      ...tracked,
+    ];
+  }
+  return tracked;
+}
+
+async function renderMirrorSelectorInPlace(
+  env: Env,
+  message: TgMessage | undefined,
+  adminId: number,
+  page = 0
+): Promise<void> {
+  const [activeDest, botUsername] = await Promise.all([
+    Repository.getSharingDestination(env),
+    TelegramAPI.getBotUsername(env),
+  ]);
+  const chats = await loadMirrorSelectorChats(env, activeDest);
+  const text = buildMirrorSelectorText(chats, activeDest, page);
+  const keyboard = buildMirrorSelectorKeyboard(chats, activeDest?.chatId || null, botUsername, page);
+
+  if (message?.chat?.id && message?.message_id) {
+    await editCallbackMessage(env, message, text, keyboard);
+  } else {
+    await TelegramAPI.sendMessage(env, adminId, text, keyboard);
+  }
+}
+
 async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void> {
   const { id: queryId, from, message } = cq;
   const adminId = Number(from.id);
   const data = cq.data || '';
 
-  if (data === 'cfg_select') {
+  if (data === 'cfg_select' || data.startsWith('cfg_sel_p_')) {
+    const rawPage = data.startsWith('cfg_sel_p_') ? Number(data.slice('cfg_sel_p_'.length)) : 0;
+    const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 0;
+    await Repository.clearAdminMirrorCapture(env, adminId);
     await TelegramAPI.answerCallbackQuery(env, queryId);
-    await TelegramAPI.sendMessage(
+    await renderMirrorSelectorInPlace(env, message, adminId, page);
+    return;
+  }
+
+  if (data.startsWith('cfg_pick_')) {
+    const targetId = data.slice('cfg_pick_'.length);
+    const result = await verifyAndSaveMirrorDestination(env, adminId, targetId);
+    if (!result.ok) {
+      await TelegramAPI.answerCallbackQuery(env, queryId, result.reason, true);
+      return;
+    }
+
+    await Repository.clearAdminMirrorCapture(env, adminId);
+    await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination updated.');
+    await editCallbackMessage(
       env,
-      adminId,
-      `<b>Select Mirror Destination</b>\n\nChoose a group or channel below, or send <code>/mirror &lt;chat_id&gt;</code>.`,
-      getConfigPickerKeyboard()
+      message,
+      buildConfigPanelText(result.destination),
+      getConfigInlineKeyboard(result.destination)
+    );
+    return;
+  }
+
+  if (data === 'cfg_fwd') {
+    await Repository.setAdminMirrorCapture(env, adminId, Date.now() + FORWARD_CAPTURE_TTL_MS);
+    await TelegramAPI.answerCallbackQuery(env, queryId);
+    await editCallbackMessage(
+      env,
+      message,
+      buildForwardCapturePromptText(),
+      getForwardCaptureKeyboard()
+    );
+    return;
+  }
+
+  if (data === 'cfg_fwd_cancel') {
+    await Repository.clearAdminMirrorCapture(env, adminId);
+    await TelegramAPI.answerCallbackQuery(env, queryId, 'Cancelled.');
+    await renderMirrorSelectorInPlace(env, message, adminId, 0);
+    return;
+  }
+
+  if (data === 'cfg_back') {
+    await Repository.clearAdminMirrorCapture(env, adminId);
+    const dest = await Repository.getSharingDestination(env);
+    await TelegramAPI.answerCallbackQuery(env, queryId);
+    await editCallbackMessage(
+      env,
+      message,
+      buildConfigPanelText(dest),
+      getConfigInlineKeyboard(dest)
     );
     return;
   }
@@ -555,6 +659,7 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
   }
 
   if (data === 'cfg_clear') {
+    await Repository.clearAdminMirrorCapture(env, adminId);
     await Repository.clearSharingDestination(env);
     await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination removed.');
     await editCallbackMessage(

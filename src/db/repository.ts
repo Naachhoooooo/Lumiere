@@ -62,6 +62,14 @@ export interface SharingDestinationRecord {
 
 export type MirrorDestinationRecord = SharingDestinationRecord;
 
+export interface KnownChatRecord {
+  chatId: string;
+  chatTitle: string;
+  chatType: string;
+  chatUsername: string;
+  updatedAt: number;
+}
+
 export interface MirrorBroadcastOutcome {
   chatId: string;
   chatTitle: string;
@@ -147,9 +155,13 @@ export interface BackupTableDump {
   subscribers: Array<Record<string, unknown>>;
   sourceConfig: Array<Record<string, unknown>>;
   sharingDestination: Array<Record<string, unknown>>;
+  knownChats?: Array<Record<string, unknown>>;
   reviewCards: Array<Record<string, unknown>>;
   broadcastLog: Array<Record<string, unknown>>;
 }
+
+// Isolate-level fallback for capture mode if Worker deploys before migration 0004 runs
+const fallbackMirrorCaptureUntil = new Map<number, number>();
 
 function rowToSubscriber(row: Record<string, unknown> | null): SubscriberRecord | null {
   if (!row) return null;
@@ -607,6 +619,137 @@ export const Repository = {
           now
         )
         .run();
+    }
+
+    await this.upsertKnownChat(env, {
+      chatId: dest.chatId,
+      chatTitle: dest.chatTitle,
+      chatType: dest.chatType,
+      chatUsername: dest.chatUsername,
+      updatedAt: now,
+    });
+  },
+
+  async upsertKnownChat(
+    env: Env,
+    chat: {
+      chatId: string;
+      chatTitle: string;
+      chatType: string;
+      chatUsername: string;
+      updatedAt?: number;
+    }
+  ): Promise<void> {
+    const now = chat.updatedAt ?? Date.now();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO known_chats (chat_id, chat_title, chat_type, chat_username, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           chat_title    = excluded.chat_title,
+           chat_type     = excluded.chat_type,
+           chat_username = excluded.chat_username,
+           updated_at    = excluded.updated_at`
+      )
+        .bind(chat.chatId, chat.chatTitle, chat.chatType, chat.chatUsername, now)
+        .run();
+    } catch {
+      // Graceful no-op if migration 0004 has not been applied yet
+    }
+  },
+
+  async removeKnownChat(env: Env, chatId: string): Promise<void> {
+    try {
+      await env.DB.prepare('DELETE FROM known_chats WHERE chat_id = ?').bind(chatId).run();
+    } catch {
+      // Graceful no-op if migration 0004 has not been applied yet
+    }
+  },
+
+  async listKnownChats(env: Env, excludeChatId?: string): Promise<KnownChatRecord[]> {
+    try {
+      const stmt = excludeChatId
+        ? env.DB.prepare(
+            `SELECT chat_id, chat_title, chat_type, chat_username, updated_at
+             FROM known_chats
+             WHERE chat_id != ?
+             ORDER BY updated_at DESC, chat_title COLLATE NOCASE ASC
+             LIMIT 64`
+          ).bind(excludeChatId)
+        : env.DB.prepare(
+            `SELECT chat_id, chat_title, chat_type, chat_username, updated_at
+             FROM known_chats
+             ORDER BY updated_at DESC, chat_title COLLATE NOCASE ASC
+             LIMIT 64`
+          );
+
+      const { results } = await stmt.all<Record<string, unknown>>();
+      return (results || [])
+        .filter((r) => Boolean(r.chat_id))
+        .map((r) => ({
+          chatId: String(r.chat_id),
+          chatTitle: String(r.chat_title || 'Unnamed Chat'),
+          chatType: String(r.chat_type || 'unknown'),
+          chatUsername: String(r.chat_username || ''),
+          updatedAt: Number(r.updated_at || 0),
+        }));
+    } catch {
+      return [];
+    }
+  },
+
+  async setAdminMirrorCapture(env: Env, adminId: number, expiresAtMs: number): Promise<void> {
+    const id = Number(adminId);
+    fallbackMirrorCaptureUntil.set(id, expiresAtMs);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO admin_mirror_capture (admin_id, expires_at)
+         VALUES (?, ?)
+         ON CONFLICT(admin_id) DO UPDATE SET expires_at = excluded.expires_at`
+      )
+        .bind(id, expiresAtMs)
+        .run();
+    } catch {
+      // Fallback map already updated for pre-migration deployments
+    }
+  },
+
+  async hasActiveAdminMirrorCapture(
+    env: Env,
+    adminId: number,
+    now: number = Date.now()
+  ): Promise<boolean> {
+    const id = Number(adminId);
+    try {
+      const row = await env.DB.prepare(
+        'SELECT expires_at FROM admin_mirror_capture WHERE admin_id = ?'
+      )
+        .bind(id)
+        .first<{ expires_at?: number }>();
+      if (!row || !row.expires_at) {
+        fallbackMirrorCaptureUntil.delete(id);
+        return false;
+      }
+      if (Number(row.expires_at) <= now) {
+        await this.clearAdminMirrorCapture(env, id);
+        return false;
+      }
+      return true;
+    } catch {
+      const fallbackExp = fallbackMirrorCaptureUntil.get(id) || 0;
+      if (fallbackExp > now) return true;
+      fallbackMirrorCaptureUntil.delete(id);
+      return false;
+    }
+  },
+
+  async clearAdminMirrorCapture(env: Env, adminId: number): Promise<void> {
+    const id = Number(adminId);
+    fallbackMirrorCaptureUntil.delete(id);
+    try {
+      await env.DB.prepare('DELETE FROM admin_mirror_capture WHERE admin_id = ?').bind(id).run();
+    } catch {
+      // Graceful no-op if migration 0004 has not been applied yet
     }
   },
 
@@ -1186,6 +1329,7 @@ export const Repository = {
         env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
         env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
         env.DB.prepare('SELECT * FROM sharing_destination ORDER BY id ASC'),
+        env.DB.prepare('SELECT * FROM known_chats ORDER BY updated_at DESC LIMIT ?').bind(cap),
         env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
         env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
       ]);
@@ -1194,24 +1338,45 @@ export const Repository = {
         subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
         sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
         sharingDestination: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
-        reviewCards: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
-        broadcastLog: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
+        knownChats: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+        reviewCards: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
+        broadcastLog: (batchResults[5]?.results || []) as Array<Record<string, unknown>>,
       };
     } catch {
-      const batchResults = await env.DB.batch([
-        env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
-        env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
-        env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
-        env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
-      ]);
+      try {
+        const batchResults = await env.DB.batch([
+          env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
+          env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
+          env.DB.prepare('SELECT * FROM sharing_destination ORDER BY id ASC'),
+          env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
+          env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
+        ]);
 
-      return {
-        subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
-        sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
-        sharingDestination: [],
-        reviewCards: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
-        broadcastLog: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
-      };
+        return {
+          subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
+          sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
+          sharingDestination: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
+          knownChats: [],
+          reviewCards: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+          broadcastLog: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
+        };
+      } catch {
+        const batchResults = await env.DB.batch([
+          env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
+          env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
+          env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
+          env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
+        ]);
+
+        return {
+          subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
+          sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
+          sharingDestination: [],
+          knownChats: [],
+          reviewCards: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
+          broadcastLog: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+        };
+      }
     }
   },
 

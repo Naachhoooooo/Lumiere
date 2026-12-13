@@ -11,12 +11,10 @@ import {
   getFormattedIST,
 } from '../config';
 import { getCreds, type Env } from '../env';
-import type {
-  InlineKeyboardMarkup,
-  ReplyKeyboardMarkup,
-} from '../types/telegram';
+import type { InlineKeyboardButton, InlineKeyboardMarkup } from '../types/telegram';
 import type {
   InsightsData,
+  KnownChatRecord,
   MirrorBroadcastOutcome,
   MirrorDeliveryStatus,
   SharingDestinationRecord,
@@ -196,10 +194,7 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
   };
 }
 
-export const CONFIG_CHAT_REQUEST_IDS = {
-  GROUP: 101,
-  CHANNEL: 102,
-} as const;
+export const MIRROR_SELECTOR_PAGE_SIZE = 8;
 
 export function formatDestinationType(chatType: string | null | undefined): string {
   const t = String(chatType || '').toLowerCase();
@@ -216,7 +211,7 @@ export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): 
       `• <b>Mirror Destination:</b> <i>None configured</i>\n` +
       `• <b>Mirror State:</b> <code>Inactive</code>\n` +
       `• <b>Supported Targets:</b> <i>Group or Channel</i>\n\n` +
-      `<i>Send <code>/mirror &lt;chat_id&gt;</code> (or <code>/config &lt;chat_id&gt;</code>) or tap <b>Select Mirror Destination</b> below.</i>`
+      `<i>Tap <b>Select Destination</b> below or send <code>/mirror &lt;chat_id&gt;</code> (alias <code>/config &lt;chat_id&gt;</code>).</i>`
     );
   }
 
@@ -265,7 +260,7 @@ export function getMirrorSettingsInlineKeyboard(
 ): InlineKeyboardMarkup {
   if (!destOrHasDest) {
     return {
-      inline_keyboard: [[{ text: 'Select Mirror Destination', callback_data: 'cfg_select' }]],
+      inline_keyboard: [[{ text: 'Select Destination', callback_data: 'cfg_select' }]],
     };
   }
 
@@ -285,37 +280,137 @@ export function getMirrorSettingsInlineKeyboard(
 
 export const getConfigInlineKeyboard = getMirrorSettingsInlineKeyboard;
 
-/**
- * Native Telegram chat picker (no admin-level access required for groups).
- */
-export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
+function truncateLabel(text: string, maxLen = 30): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, maxLen - 1)}…`;
+}
+
+export function buildMirrorSelectorText(
+  chats: KnownChatRecord[],
+  activeDest: SharingDestinationRecord | null,
+  page = 0
+): string {
+  const totalPages = Math.max(1, Math.ceil(chats.length / MIRROR_SELECTOR_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+
+  const activeLine = activeDest
+    ? `• <b>Active Mirror:</b> <code>${escapeHtml(activeDest.chatTitle)}</code> (<code>${escapeHtml(activeDest.chatId)}</code>)`
+    : `• <b>Active Mirror:</b> <i>None configured</i>`;
+
+  const pageLine =
+    totalPages > 1 ? `\n• <b>Page:</b> <code>${safePage + 1} / ${totalPages}</code>` : '';
+
+  if (chats.length === 0) {
+    return (
+      `<b>Select Mirror Destination</b>\n\n` +
+      `No groups or channels are tracked yet. Add the bot to a group or channel using the buttons below (it will auto-link as your Mirror Destination), or link an existing chat by forwarding a channel post or sending <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
+      `• <b>Tracked Chats:</b> <code>0</code>\n` +
+      activeLine
+    );
+  }
+
+  return (
+    `<b>Select Mirror Destination</b>\n\n` +
+    `Choose a group or channel below, add the bot to a new chat to auto-link it, or link a pre-existing channel by forwarding a post.\n\n` +
+    `• <b>Tracked Chats:</b> <code>${chats.length}</code>\n` +
+    activeLine +
+    pageLine
+  );
+}
+
+export function buildMirrorSelectorKeyboard(
+  chats: KnownChatRecord[],
+  activeChatId: string | null,
+  botUsername: string,
+  page = 0
+): InlineKeyboardMarkup {
+  const rows: InlineKeyboardButton[][] = [];
+  const totalPages = Math.max(1, Math.ceil(chats.length / MIRROR_SELECTOR_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const start = safePage * MIRROR_SELECTOR_PAGE_SIZE;
+  const pageChats = chats.slice(start, start + MIRROR_SELECTOR_PAGE_SIZE);
+
+  for (const chat of pageChats) {
+    const typeLabel = formatDestinationType(chat.chatType);
+    const isCurrent = Boolean(activeChatId && chat.chatId === activeChatId);
+    const title = truncateLabel(chat.chatTitle || chat.chatId, isCurrent ? 24 : 30);
+    const label = isCurrent ? `${typeLabel} · ${title} (Active)` : `${typeLabel} · ${title}`;
+    rows.push([{ text: label, callback_data: `cfg_pick_${chat.chatId}` }]);
+  }
+
+  if (totalPages > 1) {
+    const navRow: InlineKeyboardButton[] = [];
+    if (safePage > 0) {
+      navRow.push({ text: 'Previous', callback_data: `cfg_sel_p_${safePage - 1}` });
+    }
+    if (safePage < totalPages - 1) {
+      navRow.push({ text: 'Next', callback_data: `cfg_sel_p_${safePage + 1}` });
+    }
+    if (navRow.length > 0) rows.push(navRow);
+  }
+
+  const cleanBot = botUsername.trim().replace(/^@+/, '');
+  if (cleanBot) {
+    rows.push([
+      {
+        text: 'Add to Group',
+        url: `https://t.me/${cleanBot}?startgroup=mirror`,
+      },
+      {
+        text: 'Add to Channel',
+        url: `https://t.me/${cleanBot}?startchannel=mirror&admin=post_messages`,
+      },
+    ]);
+  }
+
+  rows.push([
+    { text: 'Forward Channel Post', callback_data: 'cfg_fwd' },
+    { text: 'Refresh', callback_data: safePage > 0 ? `cfg_sel_p_${safePage}` : 'cfg_select' },
+  ]);
+
+  rows.push([{ text: 'Back', callback_data: 'cfg_back' }]);
+
+  return { inline_keyboard: rows };
+}
+
+export function buildForwardCapturePromptText(): string {
+  return (
+    `<b>Link via Forwarded Post</b>\n\n` +
+    `Forward any post from your target channel or group into this chat now (expires in <b>3 minutes</b>).\n\n` +
+    `• Ensure the bot is already a member of that chat (or admin with post permission for channels).\n` +
+    `• Messages forwarded during this mode will <b>not</b> be queued as broadcasts.\n\n` +
+    `<i>Alternatively, send <code>/mirror &lt;chat_id&gt;</code> directly.</i>`
+  );
+}
+
+export function getForwardCaptureKeyboard(): InlineKeyboardMarkup {
   return {
-    keyboard: [
-      [
-        {
-          text: 'Select Mirror Group',
-          request_chat: {
-            request_id: CONFIG_CHAT_REQUEST_IDS.GROUP,
-            chat_is_channel: false,
-            request_title: true,
-            request_username: true,
-          },
-        },
-        {
-          text: 'Select Mirror Channel',
-          request_chat: {
-            request_id: CONFIG_CHAT_REQUEST_IDS.CHANNEL,
-            chat_is_channel: true,
-            request_title: true,
-            request_username: true,
-          },
-        },
-      ],
-      [{ text: 'Cancel' }],
-    ],
-    resize_keyboard: true,
-    one_time_keyboard: true,
-    input_field_placeholder: 'Pick a mirror chat or send /mirror <chat_id>...',
+    inline_keyboard: [[{ text: 'Cancel', callback_data: 'cfg_fwd_cancel' }]],
+  };
+}
+
+export function buildAutoLinkedMirrorText(dest: {
+  chatTitle: string;
+  chatType: string;
+  chatId: string;
+  chatUsername?: string;
+}): string {
+  return (
+    `<b>Mirror Destination Auto-Linked</b>\n\n` +
+    `The bot was added to a new ${formatDestinationType(dest.chatType).toLowerCase()} and automatically set it as the active Mirror Destination.\n\n` +
+    `• <b>Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
+    `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
+    `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
+    (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
+    `• <b>Mirror State:</b> <code>Active</code>\n\n` +
+    `<i>Open Mirror Settings below to switch, pause, or remove this destination anytime.</i>`
+  );
+}
+
+export function getMirrorAutoLinkedKeyboard(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [[{ text: 'Mirror Settings', callback_data: 'panel_config' }]],
   };
 }
 

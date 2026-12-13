@@ -35,6 +35,17 @@ export interface TgChatShared {
   username?: string;
 }
 
+export interface TgForwardOrigin {
+  type: 'user' | 'hidden_user' | 'chat' | 'channel' | string;
+  date?: number;
+  sender_user?: TgUser;
+  sender_user_name?: string;
+  sender_chat?: TgChat;
+  chat?: TgChat;
+  message_id?: number;
+  author_signature?: string;
+}
+
 export interface TgMessage {
   message_id: number;
   from?: TgUser;
@@ -42,7 +53,7 @@ export interface TgMessage {
   chat: TgChat;
   date?: number;
   media_group_id?: string;
-  forward_origin?: unknown;
+  forward_origin?: TgForwardOrigin;
   forward_date?: number;
   forward_from?: TgUser;
   forward_from_chat?: TgChat;

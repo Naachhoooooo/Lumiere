@@ -135,6 +135,14 @@ export function buildD1BackupSql(
     `  last_delivery_at INTEGER NOT NULL DEFAULT 0,`,
     `  last_error TEXT NOT NULL DEFAULT ''`,
     `);`,
+    `CREATE TABLE IF NOT EXISTS known_chats (`,
+    `  chat_id TEXT PRIMARY KEY,`,
+    `  chat_title TEXT NOT NULL DEFAULT '',`,
+    `  chat_type TEXT NOT NULL DEFAULT 'unknown',`,
+    `  chat_username TEXT NOT NULL DEFAULT '',`,
+    `  updated_at INTEGER NOT NULL DEFAULT 0`,
+    `);`,
+    `CREATE INDEX IF NOT EXISTS idx_known_chats_updated_at ON known_chats (updated_at DESC);`,
     ``,
     `CREATE TABLE IF NOT EXISTS broadcast_log (`,
     `  id INTEGER PRIMARY KEY AUTOINCREMENT,`,
@@ -188,6 +196,13 @@ export function buildD1BackupSql(
       'last_delivery_at', 'last_error',
     ],
     dump.sharingDestination
+  );
+
+  appendInsertStatements(
+    lines,
+    'known_chats',
+    ['chat_id', 'chat_title', 'chat_type', 'chat_username', 'updated_at'],
+    dump.knownChats || []
   );
 
   appendInsertStatements(

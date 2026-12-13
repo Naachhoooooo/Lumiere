@@ -2,11 +2,15 @@
 // LUMIERE V12.1 — REACTION TELEMETRY & CHAT MEMBERSHIP HANDLERS
 // ============================================================================
 
-import { escapeHtml } from '../config';
-import type { Env } from '../env';
+import { escapeHtml, formatTelegramHandle } from '../config';
+import { getCreds, type Env } from '../env';
 import type { TgChatMemberUpdated, TgMessageReactionUpdated } from '../types/telegram';
 import { Repository } from '../db/repository';
-import { broadcastToAdmins } from '../telegram/ui';
+import {
+  broadcastToAdmins,
+  buildAutoLinkedMirrorText,
+  getMirrorAutoLinkedKeyboard,
+} from '../telegram/ui';
 
 export async function handleMessageReaction(
   env: Env,
@@ -44,15 +48,49 @@ export async function handleBotChatMemberUpdate(
     newStatus === 'administrator' ||
     (newStatus === 'restricted' && Boolean(myChatMember.new_chat_member?.is_member));
 
-  if (!wasOut || !isIn) return;
-
   const chatTitle = myChatMember.chat.title || 'Unnamed Group/Channel';
   const chatId = String(myChatMember.chat.id);
+  const chatType = myChatMember.chat.type || 'unknown';
+  const chatUsername = formatTelegramHandle(myChatMember.chat.username);
 
-  const announcement =
-    `<b>Bot added to a new group/channel</b>\n\n` +
-    `<b>Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
-    `<b>ID:</b> <code>${escapeHtml(chatId)}</code>`;
+  if (!isIn) {
+    await Repository.removeKnownChat(env, chatId);
+    return;
+  }
 
-  await broadcastToAdmins(env, announcement);
+  const { SOURCE_ID } = getCreds(env);
+  if (SOURCE_ID && chatId === SOURCE_ID) {
+    if (wasOut) {
+      const announcement =
+        `<b>Bot added to Source group/channel</b>\n\n` +
+        `• <b>Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+        `• <b>ID:</b> <code>${escapeHtml(chatId)}</code>`;
+      await broadcastToAdmins(env, announcement);
+    }
+    return;
+  }
+
+  if (wasOut) {
+    await Repository.setSharingDestination(env, {
+      chatId,
+      chatTitle,
+      chatType,
+      chatUsername,
+      configuredById: Number(myChatMember.from?.id || 0),
+    });
+
+    await broadcastToAdmins(
+      env,
+      buildAutoLinkedMirrorText({ chatTitle, chatType, chatId, chatUsername }),
+      getMirrorAutoLinkedKeyboard()
+    );
+    return;
+  }
+
+  await Repository.upsertKnownChat(env, {
+    chatId,
+    chatTitle,
+    chatType,
+    chatUsername,
+  });
 }

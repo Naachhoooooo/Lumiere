@@ -7,6 +7,8 @@ import {
   CONFIG,
   VERSION,
   computeAdaptiveWaveUserCap,
+  computeCopyTimeoutMs,
+  computeNextPacingMps,
   computeWaveDelayMs,
   escapeHtml,
   formatDisplayName,
@@ -553,18 +555,36 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
 });
 
 describe('1,000-member optimization, hard cap, and mirror delivery reporting', () => {
-  it('scales wave user cap smoothly for small and large multi-item drops', () => {
+  it('scales wave user cap, dynamic timeouts, and AIMD pacing cleanly for 1 to 200+ message drops', () => {
     // 1-item drop with 35 subrequest budget -> full 35 users/wave
     assert.equal(computeAdaptiveWaveUserCap(1, 35, 1), 35);
     // 10-item drop -> capped at TARGET_ITEMS_PER_WAVE / 10 = 12 users/wave (120 items)
     assert.equal(computeAdaptiveWaveUserCap(10, 35, 1), 12);
-    // Heavy 60-item drop -> floor of 2 users/wave
+    // 60- and 100-item drops -> 2 users/wave
     assert.equal(computeAdaptiveWaveUserCap(60, 35, 1), 2);
+    assert.equal(computeAdaptiveWaveUserCap(100, 35, 1), 2);
+    // Heavy 150-200 item drops -> 1 user/wave (prevents 400-message burst floods)
+    assert.equal(computeAdaptiveWaveUserCap(150, 35, 2), 1);
+    assert.equal(computeAdaptiveWaveUserCap(200, 35, 2), 1);
+
+    // Dynamic copyMessages timeout scaling (prevents false-timeout duplicate retries on 100-msg chunks)
+    assert.equal(computeCopyTimeoutMs(1), 12_130);
+    assert.equal(computeCopyTimeoutMs(50), 18_500);
+    assert.equal(computeCopyTimeoutMs(100), CONFIG.COPY_TIMEOUT_MAX_MS);
+
+    // Balanced AIMD adaptive pacing: multiplicative backoff on 429, additive recovery on clean waves
+    assert.equal(computeNextPacingMps(20, true), 15);
+    assert.equal(computeNextPacingMps(15, true), 11.3);
+    assert.equal(computeNextPacingMps(11, true), CONFIG.MIN_TARGET_MSGS_PER_SECOND);
+    assert.equal(computeNextPacingMps(15, false), 15.5);
+    assert.equal(computeNextPacingMps(24, false), CONFIG.MAX_TARGET_MSGS_PER_SECOND);
+
     // Respects retry_after backoff on 429
     assert.equal(computeWaveDelayMs(40, 12), 13_000);
-    // Paces smoothly within [MIN_WAVE_DELAY_MS, MAX_WAVE_DELAY_MS]
+    // Paces smoothly within [MIN_WAVE_DELAY_MS, MAX_WAVE_DELAY_MS] using adaptive target rate
     assert.equal(computeWaveDelayMs(10, null), CONFIG.MIN_WAVE_DELAY_MS);
-    assert.equal(computeWaveDelayMs(100, null), 5_000);
+    assert.equal(computeWaveDelayMs(100, null, 20), 5_000);
+    assert.equal(computeWaveDelayMs(200, null, 10), 20_000);
     assert.equal(computeWaveDelayMs(1_000, null), CONFIG.MAX_WAVE_DELAY_MS);
   });
 

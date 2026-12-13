@@ -2,9 +2,9 @@
 // LUMIERE V12.1 — DURABLE OBJECT SQLITE SCHEMA (Zero-Write Cold Boot Guard)
 // ============================================================================
 
-const CURRENT_DO_SCHEMA_VERSION = 3;
+const CURRENT_DO_SCHEMA_VERSION = 4;
 
-const BROADCAST_JOBS_V3_COLUMNS: readonly string[] = [
+const BROADCAST_JOBS_MIGRATION_COLUMNS: readonly string[] = [
   'ALTER TABLE broadcast_jobs ADD COLUMN reached_subscribers INTEGER NOT NULL DEFAULT 0',
   "ALTER TABLE broadcast_jobs ADD COLUMN mirror_chat_id TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE broadcast_jobs ADD COLUMN mirror_chat_title TEXT NOT NULL DEFAULT ''",
@@ -14,6 +14,9 @@ const BROADCAST_JOBS_V3_COLUMNS: readonly string[] = [
   'ALTER TABLE broadcast_jobs ADD COLUMN mirror_sent_count INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE broadcast_jobs ADD COLUMN mirror_failed_count INTEGER NOT NULL DEFAULT 0',
   "ALTER TABLE broadcast_jobs ADD COLUMN mirror_error TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE broadcast_jobs ADD COLUMN prefetched_ids_json TEXT NOT NULL DEFAULT '[]'",
+  'ALTER TABLE broadcast_jobs ADD COLUMN mirror_retry_after_at INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE broadcast_jobs ADD COLUMN pacing_mps REAL NOT NULL DEFAULT 20',
 ];
 
 /**
@@ -80,6 +83,9 @@ export function ensureDoSchema(sql: SqlStorage): void {
       mirror_sent_count INTEGER NOT NULL DEFAULT 0,
       mirror_failed_count INTEGER NOT NULL DEFAULT 0,
       mirror_error TEXT NOT NULL DEFAULT '',
+      prefetched_ids_json TEXT NOT NULL DEFAULT '[]',
+      mirror_retry_after_at INTEGER NOT NULL DEFAULT 0,
+      pacing_mps REAL NOT NULL DEFAULT 20,
       status TEXT NOT NULL DEFAULT 'QUEUED',
       panel_messages_json TEXT NOT NULL DEFAULT '[]',
       started_at INTEGER NOT NULL DEFAULT 0,
@@ -112,8 +118,8 @@ export function ensureDoSchema(sql: SqlStorage): void {
     );
   `);
 
-  // Safe idempotent column additions when upgrading an existing v1/v2 Durable Object
-  for (const alterSql of BROADCAST_JOBS_V3_COLUMNS) {
+  // Safe idempotent column additions when upgrading an existing v1/v2/v3 Durable Object
+  for (const alterSql of BROADCAST_JOBS_MIGRATION_COLUMNS) {
     try {
       sql.exec(alterSql);
     } catch {

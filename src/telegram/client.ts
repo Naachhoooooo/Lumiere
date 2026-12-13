@@ -2,7 +2,7 @@
 // LUMIERE V12.1 — TELEGRAM BOT API CLIENT (Socket-Safe, Zero Side Effects)
 // ============================================================================
 
-import { CONFIG, logEvent } from '../config';
+import { CONFIG, computeCopyTimeoutMs, logEvent } from '../config';
 import { getCreds, type Env } from '../env';
 import type {
   InlineKeyboardMarkup,
@@ -233,7 +233,7 @@ export const TelegramAPI = {
           message_ids: messageIds,
           disable_notification: true,
         }),
-        signal: AbortSignal.timeout(CONFIG.API_TIMEOUT_MS),
+        signal: AbortSignal.timeout(computeCopyTimeoutMs(messageIds.length)),
       });
 
       const body = (await res.json().catch(() => ({ ok: false }))) as TgApiResponse<

@@ -6,6 +6,7 @@ import { DurableObject } from 'cloudflare:workers';
 import {
   CONFIG,
   computeAdaptiveWaveUserCap,
+  computeNextPacingMps,
   computeWaveDelayMs,
   escapeHtml,
   logEvent,
@@ -56,6 +57,9 @@ type BroadcastJobRow = {
   mirror_sent_count: number;
   mirror_failed_count: number;
   mirror_error: string;
+  prefetched_ids_json: string;
+  mirror_retry_after_at: number;
+  pacing_mps: number;
   status: string;
   panel_messages_json: string;
   started_at: number;
@@ -91,6 +95,7 @@ interface MirrorWaveUpdate {
   attempts: number;
   status: MirrorDeliveryStatus | 'PENDING';
   error: string;
+  retryAfterAt: number;
 }
 
 interface RetryCheckpoint {
@@ -123,6 +128,32 @@ function parsePanelMessages(rawJson: string | null | undefined): PanelMessageRef
   } catch {
     return [];
   }
+}
+
+function parseNumberArray(rawJson: string | null | undefined): number[] {
+  try {
+    const parsed = JSON.parse(rawJson || '[]') as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((n) => Number(n))
+      .filter((n) => Number.isSafeInteger(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+function mergeDeliveryUpdates(
+  existing: Array<{ userId: number; count: number }>,
+  incoming: Array<{ userId: number; count: number }>
+): Array<{ userId: number; count: number }> {
+  const byUser = new Map<number, number>();
+  for (const d of existing) {
+    byUser.set(d.userId, (byUser.get(d.userId) || 0) + d.count);
+  }
+  for (const d of incoming) {
+    byUser.set(d.userId, (byUser.get(d.userId) || 0) + d.count);
+  }
+  return Array.from(byUser.entries()).map(([userId, count]) => ({ userId, count }));
 }
 
 function countRemainingItems(chunks: number[][], startChunkIdx: number): number {
@@ -561,7 +592,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   async abortRunningJobs(): Promise<{ abortedCount: number }> {
     const abortedCount = this.ctx.storage.transactionSync(() => {
       const cursor = this.sql.exec(
-        "UPDATE broadcast_jobs SET status = 'ABORTED', error_reason = 'Cancelled by admin' WHERE status IN ('RUNNING', 'QUEUED')"
+        "UPDATE broadcast_jobs SET status = 'ABORTED', error_reason = 'Cancelled by admin', prefetched_ids_json = '[]' WHERE status IN ('RUNNING', 'QUEUED')"
       );
       this.sql.exec('DELETE FROM retry_queue');
       return Number(cursor.rowsWritten || 0);
@@ -571,12 +602,6 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    let subrequestsUsed = await this.flushPendingD1Commits(15);
-    if (subrequestsUsed >= 15) {
-      await this.scheduleNextAlarm(400);
-      return;
-    }
-
     const meta = this.readQueueMeta();
     if (meta.active && meta.expires_at > 0 && Date.now() >= Number(meta.expires_at)) {
       this.freezeQueueIntoJobSync();
@@ -588,6 +613,18 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       )
       .toArray()[0];
 
+    // Only drain pending D1 commits at alarm entry when idle or when multiple coalesced
+    // batches have queued up; otherwise let small wave stats coalesce across waves.
+    let subrequestsUsed = 0;
+    const pendingCommitRows = this.countPendingD1Commits();
+    if ((!job && pendingCommitRows > 0) || pendingCommitRows >= 2) {
+      subrequestsUsed = await this.flushPendingD1Commits(15);
+      if (subrequestsUsed >= 15) {
+        await this.scheduleNextAlarm(400);
+        return;
+      }
+    }
+
     if (!job) {
       const promoted = await this.promoteNextQueuedJob(subrequestsUsed);
       subrequestsUsed = promoted.subrequestsUsed;
@@ -595,7 +632,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       if (!job) return;
     }
 
-    // Strictly reserve headroom for 1 D1 cursor fetch + up to 2 D1 flush batches (< 50 Free Tier cap)
+    // Strictly reserve headroom for 1 D1 prefetch query + up to 2 D1 flush batches (< 50 Free Tier cap)
     const remainingHeadroom = CONFIG.MAX_SUBREQUESTS_PER_ALARM - subrequestsUsed - 3;
     const waveBudget = Math.min(CONFIG.MAX_COPY_SUBREQUESTS_PER_WAVE, remainingHeadroom);
     if (waveBudget < 1) {
@@ -710,14 +747,26 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       return;
     }
 
-    const { mirrorTask, waveTasks, retryIdsPulled, highestNewCursorId, d1QueriesMade } =
-      await this.planWaveTasks(job, chunks, waveBudget);
+    const {
+      mirrorTask,
+      mirrorWaitingUntilMs,
+      waveTasks,
+      retryIdsPulled,
+      highestNewCursorId,
+      remainingPrefetchedIds,
+      d1QueriesMade,
+    } = await this.planWaveTasks(job, chunks, waveBudget);
 
     let totalSubrequestsUsed = subrequestsUsedBeforeWave + d1QueriesMade;
 
     if (!mirrorTask && waveTasks.length === 0) {
       for (const uid of retryIdsPulled) {
         this.sql.exec('DELETE FROM retry_queue WHERE job_id = ? AND user_id = ?', job.id, uid);
+      }
+      if (mirrorWaitingUntilMs !== null) {
+        const waitMs = Math.max(500, mirrorWaitingUntilMs - Date.now());
+        await this.scheduleNextAlarm(waitMs);
+        return;
       }
       await this.completeJobOrDefer(job, totalSubrequestsUsed);
       return;
@@ -740,17 +789,27 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       return;
     }
 
-    const latestStatus = this.commitWaveStateSync(
+    const currentPacingMps = Number(job.pacing_mps || CONFIG.TARGET_MSGS_PER_SECOND);
+    const nextPacingMps =
+      waveTasks.length > 0
+        ? computeNextPacingMps(currentPacingMps, exec.rateLimitRetryAfterSec !== null)
+        : currentPacingMps;
+
+    const { status: latestStatus, shouldFlushD1 } = this.commitWaveStateSync(
       job.id,
       highestNewCursorId,
+      remainingPrefetchedIds,
+      nextPacingMps,
       lastBroadcastMsgId,
       retryIdsPulled,
       exec
     );
 
-    const flushBudget = Math.max(0, Math.min(2, CONFIG.MAX_SUBREQUESTS_PER_ALARM - totalSubrequestsUsed));
-    if (flushBudget > 0) {
-      await this.flushPendingD1Commits(flushBudget);
+    if (shouldFlushD1 || latestStatus !== 'RUNNING') {
+      const flushBudget = Math.max(0, Math.min(2, CONFIG.MAX_SUBREQUESTS_PER_ALARM - totalSubrequestsUsed));
+      if (flushBudget > 0) {
+        await this.flushPendingD1Commits(flushBudget);
+      }
     }
 
     if (latestStatus !== 'RUNNING') {
@@ -763,10 +822,15 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       logEvent('warn', 'broadcast_rate_limited', {
         jobId: Number(job.id),
         retryAfterSec: exec.rateLimitRetryAfterSec,
+        nextPacingMps,
       });
     }
 
-    const nextDelayMs = computeWaveDelayMs(totalMsgsSent, exec.rateLimitRetryAfterSec);
+    const nextDelayMs = computeWaveDelayMs(
+      totalMsgsSent,
+      exec.rateLimitRetryAfterSec,
+      nextPacingMps
+    );
     await this.scheduleNextAlarm(nextDelayMs);
   }
 
@@ -776,30 +840,39 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     waveBudget: number
   ): Promise<{
     mirrorTask: MirrorWaveTask | null;
+    mirrorWaitingUntilMs: number | null;
     waveTasks: WaveTask[];
     retryIdsPulled: number[];
     highestNewCursorId: number;
+    remainingPrefetchedIds: number[];
     d1QueriesMade: number;
   }> {
+    const now = Date.now();
     let remainingBudget = waveBudget;
     let mirrorTask: MirrorWaveTask | null = null;
+    let mirrorWaitingUntilMs: number | null = null;
     const waveTasks: WaveTask[] = [];
     const retryIdsPulled: number[] = [];
     let d1QueriesMade = 0;
 
-    // 1. Schedule isolated Mirror Destination delivery first (never mixed into subscriber counters)
+    // 1. Schedule isolated Mirror Destination delivery only when its own cooldown is clear
     if (job.mirror_status === 'PENDING' && job.mirror_chat_id && remainingBudget > 0) {
       const mirrorChatId = Number(job.mirror_chat_id);
       const startIdx = Math.max(0, Number(job.mirror_next_chunk_idx || 0));
+      const mirrorRetryAfterAt = Number(job.mirror_retry_after_at || 0);
       if (Number.isSafeInteger(mirrorChatId) && mirrorChatId < 0 && startIdx < chunks.length) {
-        const takeChunks = Math.min(chunks.length - startIdx, remainingBudget);
-        remainingBudget -= takeChunks;
-        mirrorTask = {
-          chatId: mirrorChatId,
-          nextChunkIdx: startIdx,
-          endChunkIdx: startIdx + takeChunks,
-          attempts: Number(job.mirror_attempts || 0),
-        };
+        if (mirrorRetryAfterAt > now) {
+          mirrorWaitingUntilMs = mirrorRetryAfterAt;
+        } else {
+          const takeChunks = Math.min(chunks.length - startIdx, remainingBudget);
+          remainingBudget -= takeChunks;
+          mirrorTask = {
+            chatId: mirrorChatId,
+            nextChunkIdx: startIdx,
+            endChunkIdx: startIdx + takeChunks,
+            attempts: Number(job.mirror_attempts || 0),
+          };
+        }
       }
     }
 
@@ -828,8 +901,10 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       });
     }
 
-    // 3. Keyset-paginated fetch of next approved subscribers, scaled for flood-safe pacing
+    // 3. Consume from 100-ID prefetch buffer (only hitting D1 when buffer needs refill)
     let highestNewCursorId = Number(job.cursor_subscriber_id);
+    let prefetchedIds = parseNumberArray(job.prefetched_ids_json);
+
     if (remainingBudget > 0) {
       const canFitFullBatch = chunks.length <= remainingBudget;
       const adaptiveMaxNewUsers = canFitFullBatch
@@ -839,16 +914,30 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           : 0;
 
       if (adaptiveMaxNewUsers > 0) {
-        d1QueriesMade += 1;
-        const newSubIds = await Repository.getApprovedUserIdsAfterCursor(
-          this.env,
-          Number(job.cursor_subscriber_id),
-          adaptiveMaxNewUsers
-        );
-        for (const uid of newSubIds) {
-          if (uid > highestNewCursorId) highestNewCursorId = uid;
+        if (prefetchedIds.length < adaptiveMaxNewUsers) {
+          d1QueriesMade += 1;
+          const fetchSize = Math.max(adaptiveMaxNewUsers, CONFIG.SUBSCRIBER_PREFETCH_BATCH_SIZE);
+          const fetchedIds = await Repository.getApprovedUserIdsAfterCursor(
+            this.env,
+            highestNewCursorId,
+            fetchSize
+          );
+          for (const uid of fetchedIds) {
+            if (uid > highestNewCursorId) highestNewCursorId = uid;
+          }
+          if (fetchedIds.length > 0) {
+            prefetchedIds = [...prefetchedIds, ...fetchedIds];
+          }
+        }
+
+        let consumedCount = 0;
+        const maxToPull = Math.min(adaptiveMaxNewUsers, prefetchedIds.length);
+        for (let i = 0; i < maxToPull; i++) {
+          const uid = prefetchedIds[i]!;
           const takeChunks = canFitFullBatch ? chunks.length : remainingBudget;
+          if (takeChunks <= 0) break;
           remainingBudget -= takeChunks;
+          consumedCount += 1;
           waveTasks.push({
             userId: uid,
             nextChunkIdx: 0,
@@ -857,10 +946,19 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           });
           if (remainingBudget <= 0) break;
         }
+        prefetchedIds = prefetchedIds.slice(consumedCount);
       }
     }
 
-    return { mirrorTask, waveTasks, retryIdsPulled, highestNewCursorId, d1QueriesMade };
+    return {
+      mirrorTask,
+      mirrorWaitingUntilMs,
+      waveTasks,
+      retryIdsPulled,
+      highestNewCursorId,
+      remainingPrefetchedIds: prefetchedIds,
+      d1QueriesMade,
+    };
   }
 
   private async executeMirrorTask(
@@ -875,10 +973,11 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     let attempts = mirrorTask.attempts;
     let status: MirrorDeliveryStatus | 'PENDING' = 'PENDING';
     let error = job.mirror_error || '';
+    let retryAfterAt = 0;
     let stoppedEarly = false;
 
     for (let c = mirrorTask.nextChunkIdx; c < mirrorTask.endChunkIdx; c++) {
-      if (result.rateLimitRetryAfterSec !== null || result.fatalSourceError !== null) {
+      if (result.fatalSourceError !== null) {
         nextChunkIdx = c;
         stoppedEarly = true;
         break;
@@ -902,11 +1001,14 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       nextChunkIdx = c;
 
       if (outcome.kind === 'rate_limited') {
-        result.rateLimitRetryAfterSec = Math.max(
-          result.rateLimitRetryAfterSec ?? 0,
-          outcome.retryAfterSec
-        );
+        // Isolate mirror group/channel 429 cooldown so subscriber delivery never stalls
+        retryAfterAt = Date.now() + Math.max(2_000, (outcome.retryAfterSec + 1) * 1_000);
         status = 'PENDING';
+        logEvent('warn', 'mirror_destination_rate_limited', {
+          jobId: Number(job.id),
+          chatId: job.mirror_chat_id,
+          retryAfterSec: outcome.retryAfterSec,
+        });
       } else if (outcome.kind === 'source_fatal') {
         result.fatalSourceError = outcome.description;
         status = 'FAILED';
@@ -953,6 +1055,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       attempts,
       status,
       error,
+      retryAfterAt,
     };
   }
 
@@ -1099,6 +1202,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
            status               = 'ABORTED',
            error_reason         = ?,
            cursor_subscriber_id = ?,
+           prefetched_ids_json  = '[]',
            reached_subscribers  = reached_subscribers + ?,
            sent_count           = sent_count + ?,
            failed_count         = failed_count + ?,
@@ -1137,16 +1241,19 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Atomically commits cursor advancement, exact subscriber reach, isolated mirror
-   * progress, retry checkpoints, and pending D1 stats BEFORE D1 network I/O.
+   * Atomically commits cursor advancement, prefetch buffer tail, adaptive pacing,
+   * exact subscriber reach, isolated mirror progress/cooldown, retry checkpoints,
+   * and coalesced D1 delivery stats BEFORE D1 network I/O.
    */
   private commitWaveStateSync(
     jobId: number,
     highestNewCursorId: number,
+    remainingPrefetchedIds: number[],
+    nextPacingMps: number,
     lastBroadcastMsgId: number,
     retryIdsPulled: number[],
     exec: WaveExecutionResult
-  ): string {
+  ): { status: string; shouldFlushD1: boolean } {
     return this.ctx.storage.transactionSync(() => {
       const currentRow = this.sql
         .exec<{ status: string }>('SELECT status FROM broadcast_jobs WHERE id = ?', jobId)
@@ -1156,12 +1263,16 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       this.sql.exec(
         `UPDATE broadcast_jobs SET
            cursor_subscriber_id = ?,
+           prefetched_ids_json  = ?,
+           pacing_mps           = ?,
            reached_subscribers  = reached_subscribers + ?,
            sent_count           = sent_count + ?,
            failed_count         = failed_count + ?,
            blocked_count        = blocked_count + ?
          WHERE id = ?`,
         highestNewCursorId,
+        JSON.stringify(remainingPrefetchedIds),
+        nextPacingMps,
         exec.waveReachedSubscribers,
         exec.waveSent,
         exec.waveFailed,
@@ -1177,7 +1288,8 @@ export class BroadcastCoordinator extends DurableObject<Env> {
              mirror_attempts       = ?,
              mirror_sent_count     = mirror_sent_count + ?,
              mirror_failed_count   = mirror_failed_count + ?,
-             mirror_error          = ?
+             mirror_error          = ?,
+             mirror_retry_after_at = ?
            WHERE id = ?`,
           exec.mirrorUpdate.status,
           exec.mirrorUpdate.nextChunkIdx,
@@ -1185,18 +1297,53 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           exec.mirrorUpdate.sentDelta,
           exec.mirrorUpdate.failedDelta,
           exec.mirrorUpdate.error,
+          exec.mirrorUpdate.retryAfterAt,
           jobId
         );
       }
 
+      let bufferedStmtCount = 0;
       if (exec.deliveryUpdates.length > 0 || exec.blockedUserIds.length > 0) {
-        this.sql.exec(
-          'INSERT INTO pending_d1_commits (deliveries_json, blocked_ids_json, last_broadcast_msg_id, created_at) VALUES (?, ?, ?, ?)',
-          JSON.stringify(exec.deliveryUpdates),
-          JSON.stringify(exec.blockedUserIds),
-          lastBroadcastMsgId,
-          Date.now()
-        );
+        const latestCommit = this.sql
+          .exec<PendingD1CommitRow>(
+            'SELECT id, deliveries_json, blocked_ids_json, last_broadcast_msg_id FROM pending_d1_commits ORDER BY id DESC LIMIT 1'
+          )
+          .toArray()[0];
+
+        let coalesced = false;
+        if (latestCommit) {
+          const prevDeliveries = JSON.parse(latestCommit.deliveries_json) as Array<{
+            userId: number;
+            count: number;
+          }>;
+          const prevBlocked = JSON.parse(latestCommit.blocked_ids_json) as number[];
+          const mergedDeliveries = mergeDeliveryUpdates(prevDeliveries, exec.deliveryUpdates);
+          const mergedBlocked = Array.from(new Set([...prevBlocked, ...exec.blockedUserIds]));
+          const mergedStmtCount = mergedDeliveries.length + mergedBlocked.length * 2;
+
+          if (mergedStmtCount <= CONFIG.MAX_D1_BATCH_STATEMENTS) {
+            this.sql.exec(
+              'UPDATE pending_d1_commits SET deliveries_json = ?, blocked_ids_json = ?, last_broadcast_msg_id = ? WHERE id = ?',
+              JSON.stringify(mergedDeliveries),
+              JSON.stringify(mergedBlocked),
+              lastBroadcastMsgId,
+              latestCommit.id
+            );
+            bufferedStmtCount = mergedStmtCount;
+            coalesced = true;
+          }
+        }
+
+        if (!coalesced) {
+          this.sql.exec(
+            'INSERT INTO pending_d1_commits (deliveries_json, blocked_ids_json, last_broadcast_msg_id, created_at) VALUES (?, ?, ?, ?)',
+            JSON.stringify(exec.deliveryUpdates),
+            JSON.stringify(exec.blockedUserIds),
+            lastBroadcastMsgId,
+            Date.now()
+          );
+          bufferedStmtCount = exec.deliveryUpdates.length + exec.blockedUserIds.length * 2;
+        }
       }
 
       if (status === 'RUNNING') {
@@ -1216,7 +1363,13 @@ export class BroadcastCoordinator extends DurableObject<Env> {
         this.sql.exec('DELETE FROM retry_queue WHERE job_id = ?', jobId);
       }
 
-      return status;
+      const pendingRows = this.countPendingD1Commits();
+      const shouldFlushD1 =
+        exec.blockedUserIds.length > 0 ||
+        pendingRows >= 2 ||
+        bufferedStmtCount >= CONFIG.D1_COMMIT_FLUSH_THRESHOLD;
+
+      return { status, shouldFlushD1 };
     });
   }
 
@@ -1252,7 +1405,10 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     const elapsed = Math.max(0, Date.now() - Number(freshJob.started_at || Date.now()));
 
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec("UPDATE broadcast_jobs SET status = 'DONE' WHERE id = ?", freshJob.id);
+      this.sql.exec(
+        "UPDATE broadcast_jobs SET status = 'DONE', prefetched_ids_json = '[]' WHERE id = ?",
+        freshJob.id
+      );
       this.sql.exec('DELETE FROM retry_queue WHERE job_id = ?', freshJob.id);
       this.sql.exec(
         `DELETE FROM broadcast_jobs

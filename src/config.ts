@@ -24,16 +24,25 @@ export const CONFIG = {
   MAX_SUBREQUESTS_PER_ALARM: 46,            // Hard safety ceiling beneath 50 Free Tier cap
   MAX_COPY_SUBREQUESTS_PER_WAVE: 35,        // Fast & safe wave cap for up to 1,000 members
   TARGET_ITEMS_PER_WAVE: 120,               // Smooths multi-item drops beneath Telegram flood wall
+  HEAVY_BATCH_SINGLE_USER_THRESHOLD: 150,   // Drop to 1 user/wave on 150+ item drops to prevent 400-msg bursts
   USER_CONCURRENCY: 5,                      // Safe under Cloudflare's 6-socket simultaneous cap
-  API_TIMEOUT_MS: 12_000,                   // Fast timeout prevents stalled wave hangs
+  API_TIMEOUT_MS: 12_000,                   // Base Telegram API timeout
+  COPY_TIMEOUT_PER_MSG_MS: 130,             // Extra timeout headroom per message in copyMessages
+  COPY_TIMEOUT_MAX_MS: 25_000,              // Prevents false-timeout duplicate retries on 100-msg chunks
   MAX_RETRY_ATTEMPTS: 3,                    // Transient network/5xx retry cap per target
 
-  // Adaptive wave pacing (stays smoothly beneath Telegram's ~30 msg/s flood wall)
+  // Balanced AIMD adaptive pacing (auto-tunes beneath Telegram's ~30 msg/s flood wall)
+  MIN_TARGET_MSGS_PER_SECOND: 10,
   TARGET_MSGS_PER_SECOND: 20,
+  MAX_TARGET_MSGS_PER_SECOND: 24,
+  PACING_DECAY_FACTOR: 0.75,                // Multiplicative step-down on subscriber 429
+  PACING_RECOVERY_STEP: 0.5,                // Gradual additive recovery per clean wave
   MIN_WAVE_DELAY_MS: 1_200,
-  MAX_WAVE_DELAY_MS: 15_000,
+  MAX_WAVE_DELAY_MS: 25_000,
 
-  // D1 Write Hygiene & Retention
+  // D1 Write Hygiene, Prefetching & Retention
+  SUBSCRIBER_PREFETCH_BATCH_SIZE: 100,      // Prefetch 100 subscriber IDs per D1 query (10 queries/1,000)
+  D1_COMMIT_FLUSH_THRESHOLD: 40,            // Coalesce small wave commits up to 40 D1 statements
   MAX_D1_BATCH_STATEMENTS: 50,              // Keeps D1 batch commits lean and reliable
   ACTIVITY_DEBOUNCE_MS: 5 * 60 * 1000,      // Max 1 last_active_at write per user per 5 min
   REQUEST_COOLDOWN_MS: 5 * 60 * 1000,       // Cooldown between access requests from same user
@@ -45,8 +54,9 @@ export const CONFIG = {
 
 /**
  * Computes the optimal maximum number of full-batch subscribers to include in a
- * single wave so small drops (1-3 items) finish 1,000 members rapidly while
- * heavy multi-item drops avoid Telegram 429 flood spikes.
+ * single wave: blasts small drops (1-3 items) rapidly at up to 35 users/wave,
+ * paces 60-149 item drops at 2 users/wave, and drops to 1 user/wave at 150+
+ * items so 200-message batches never trigger 400-message bursts.
  */
 export function computeAdaptiveWaveUserCap(
   totalItems: number,
@@ -58,21 +68,68 @@ export function computeAdaptiveWaveUserCap(
   if (subrequestCap <= 0) return 0;
 
   const safeItems = Math.max(1, totalItems);
+  if (safeItems >= CONFIG.HEAVY_BATCH_SINGLE_USER_THRESHOLD) {
+    return 1;
+  }
+
   const floodSafeCap = Math.max(2, Math.floor(CONFIG.TARGET_ITEMS_PER_WAVE / safeItems));
   return Math.max(1, Math.min(subrequestCap, floodSafeCap));
 }
 
 /**
- * Computes the inter-wave alarm delay based on actual copied messages or rate-limit retry_after.
+ * Scales copyMessages HTTP timeout by chunk size so 50-100 message media copies
+ * do not suffer premature timeouts that would cause duplicate retries.
+ */
+export function computeCopyTimeoutMs(messageCount: number): number {
+  const safeCount = Math.max(0, Math.floor(messageCount));
+  return Math.min(
+    CONFIG.COPY_TIMEOUT_MAX_MS,
+    CONFIG.API_TIMEOUT_MS + safeCount * CONFIG.COPY_TIMEOUT_PER_MSG_MS
+  );
+}
+
+/**
+ * Balanced AIMD rate controller: steps down multiplicatively on subscriber 429
+ * responses and recovers gradually on clean waves.
+ */
+export function computeNextPacingMps(currentMps: number, hitRateLimit: boolean): number {
+  const base =
+    Number.isFinite(currentMps) && currentMps > 0 ? currentMps : CONFIG.TARGET_MSGS_PER_SECOND;
+  const clamped = Math.min(
+    CONFIG.MAX_TARGET_MSGS_PER_SECOND,
+    Math.max(CONFIG.MIN_TARGET_MSGS_PER_SECOND, base)
+  );
+
+  if (hitRateLimit) {
+    return Math.max(
+      CONFIG.MIN_TARGET_MSGS_PER_SECOND,
+      Math.round(clamped * CONFIG.PACING_DECAY_FACTOR * 10) / 10
+    );
+  }
+
+  return Math.min(
+    CONFIG.MAX_TARGET_MSGS_PER_SECOND,
+    Math.round((clamped + CONFIG.PACING_RECOVERY_STEP) * 10) / 10
+  );
+}
+
+/**
+ * Computes the inter-wave alarm delay based on actual copied messages, adaptive
+ * pacing rate, or Telegram rate-limit retry_after.
  */
 export function computeWaveDelayMs(
   totalMessagesSentInWave: number,
-  rateLimitRetryAfterSec: number | null
+  rateLimitRetryAfterSec: number | null,
+  targetMsgsPerSec: number = CONFIG.TARGET_MSGS_PER_SECOND
 ): number {
   if (rateLimitRetryAfterSec !== null) {
     return Math.max(2_000, (rateLimitRetryAfterSec + 1) * 1_000);
   }
-  const pacedMs = Math.ceil(Math.max(1, totalMessagesSentInWave) / CONFIG.TARGET_MSGS_PER_SECOND) * 1_000;
+  const effectiveMps =
+    Number.isFinite(targetMsgsPerSec) && targetMsgsPerSec > 0
+      ? targetMsgsPerSec
+      : CONFIG.TARGET_MSGS_PER_SECOND;
+  const pacedMs = Math.ceil(Math.max(1, totalMessagesSentInWave) / effectiveMps) * 1_000;
   return Math.min(CONFIG.MAX_WAVE_DELAY_MS, Math.max(CONFIG.MIN_WAVE_DELAY_MS, pacedMs));
 }
 

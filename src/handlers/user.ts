@@ -53,16 +53,28 @@ export async function handleRegularUserMessage(
 
   if (user.status === 'BLOCKED') {
     if (user.approvedAt) {
-      await Repository.updateUserStatus(env, chatId, 'APPROVED');
-      ctx.waitUntil(Repository.logTelemetryEvent(env, chatId, 'UNBLOCK_REJOIN'));
-      await TelegramAPI.sendMessage(
-        env,
-        chatId,
-        buildActiveCard(
-          user,
-          'Welcome back — your subscription has been restored. All new releases will be delivered to this chat automatically.'
-        )
-      );
+      const outcome = await Repository.restoreBlockedUserAtomic(env, chatId);
+      if (outcome === 'RESTORED') {
+        ctx.waitUntil(Repository.logTelemetryEvent(env, chatId, 'UNBLOCK_REJOIN'));
+        await TelegramAPI.sendMessage(
+          env,
+          chatId,
+          buildActiveCard(
+            user,
+            'Welcome back — your subscription has been restored. All new releases will be delivered to this chat automatically.'
+          )
+        );
+      } else if (outcome === 'CAPACITY_REACHED') {
+        await TelegramAPI.sendMessage(
+          env,
+          chatId,
+          `🎬 <b>Lumiere Exclusive Network</b>\n\n` +
+            `The network is currently at full capacity (1,000 active members), so your subscription cannot be automatically restored right now. Please try again later or contact a moderator.\n\n` +
+            `• <b>Status:</b> <code>Waitlisted (Capacity Full)</code>`
+        );
+      } else {
+        await buildAccessRequestPrompt(env, chatId);
+      }
     } else {
       await buildAccessRequestPrompt(env, chatId);
     }

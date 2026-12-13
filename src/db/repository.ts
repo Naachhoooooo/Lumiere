@@ -8,6 +8,9 @@ import type { TgChat, TgUser } from '../types/telegram';
 import { TelegramAPI } from '../telegram/client';
 
 export type SubscriberStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'BLOCKED';
+export type MirrorDeliveryStatus = '' | 'NONE' | 'PAUSED' | 'DELIVERED' | 'PARTIAL' | 'FAILED';
+export type ModerationOutcome = 'APPROVED' | 'REJECTED' | 'CAPACITY_REACHED' | 'ALREADY_PROCESSED';
+export type RejoinOutcome = 'RESTORED' | 'CAPACITY_REACHED' | 'NOT_ELIGIBLE';
 
 export interface ReviewerInfo {
   id: number;
@@ -46,6 +49,26 @@ export interface SharingDestinationRecord {
   chatUsername: string;
   configuredById: number;
   updatedAt: number;
+  isEnabled: boolean;
+  totalBroadcasts: number;
+  totalItemsDelivered: number;
+  totalFailures: number;
+  lastDeliveryStatus: MirrorDeliveryStatus;
+  lastDeliveryItems: number;
+  lastDeliveryExpected: number;
+  lastDeliveryAt: number;
+  lastError: string;
+}
+
+export type MirrorDestinationRecord = SharingDestinationRecord;
+
+export interface MirrorBroadcastOutcome {
+  chatId: string;
+  chatTitle: string;
+  status: MirrorDeliveryStatus;
+  deliveredCount: number;
+  failedCount: number;
+  error: string;
 }
 
 export interface BroadcastLogInput {
@@ -53,10 +76,12 @@ export interface BroadcastLogInput {
   sourceTitle: string;
   itemCount: number;
   subscriberCount: number;
+  reachedSubscribers: number;
   deliveredCount: number;
   failedCount: number;
   blockedCount: number;
   elapsed: number;
+  mirror?: MirrorBroadcastOutcome | null;
 }
 
 export interface InsightsData {
@@ -72,10 +97,16 @@ export interface InsightsData {
   reactions30d: number;
   churns7d: number;
   rejoins7d: number;
+  mirror: SharingDestinationRecord | null;
   lastBroadcast: {
     completedAt: number;
     deliveredCount: number;
     failedCount: number;
+    reachedSubscribers: number;
+    mirrorStatus: MirrorDeliveryStatus;
+    mirrorDeliveredCount: number;
+    mirrorFailedCount: number;
+    mirrorChatTitle: string;
   } | null;
 }
 
@@ -104,6 +135,12 @@ export interface MonthlyReportData {
   latestDrop: { completedAt: number; itemCount: number } | null;
   reactionCount: number;
   topReactions: Array<{ emoji: string; count: number }>;
+  mirrorBatchesDelivered: number;
+  mirrorBatchesPartial: number;
+  mirrorBatchesFailed: number;
+  mirrorBatchesPaused: number;
+  mirrorItemsDelivered: number;
+  mirrorDestination: SharingDestinationRecord | null;
 }
 
 export interface BackupTableDump {
@@ -138,6 +175,29 @@ function rowToSubscriber(row: Record<string, unknown> | null): SubscriberRecord 
           username: String(row.reviewed_by_user || 'N/A'),
         }
       : null,
+  };
+}
+
+function rowToMirrorDestination(
+  row: Record<string, unknown> | null | undefined
+): SharingDestinationRecord | null {
+  if (!row || !row.chat_id) return null;
+  return {
+    chatId: String(row.chat_id),
+    chatTitle: String(row.chat_title || 'Mirror Destination'),
+    chatType: String(row.chat_type || 'unknown'),
+    chatUsername: String(row.chat_username || ''),
+    configuredById: Number(row.configured_by_id || 0),
+    updatedAt: Number(row.updated_at || 0),
+    isEnabled: row.is_enabled === undefined ? true : Boolean(Number(row.is_enabled)),
+    totalBroadcasts: Number(row.total_broadcasts || 0),
+    totalItemsDelivered: Number(row.total_items_delivered || 0),
+    totalFailures: Number(row.total_failures || 0),
+    lastDeliveryStatus: String(row.last_delivery_status || '') as MirrorDeliveryStatus,
+    lastDeliveryItems: Number(row.last_delivery_items || 0),
+    lastDeliveryExpected: Number(row.last_delivery_expected || 0),
+    lastDeliveryAt: Number(row.last_delivery_at || 0),
+    lastError: String(row.last_error || ''),
   };
 }
 
@@ -323,8 +383,8 @@ export const Repository = {
   },
 
   /**
-   * Atomic conditional moderation transition: prevents double-processing when
-   * two admins tap Approve/Reject simultaneously.
+   * Atomic conditional moderation transition with hard 1,000-member capacity guard.
+   * Prevents both concurrent double-processing and exceeding MAX_APPROVED_SUBSCRIBERS.
    */
   async processPendingModerationAtomic(
     env: Env,
@@ -332,34 +392,94 @@ export const Repository = {
     isApprove: boolean,
     reviewer: ReviewerInfo,
     now: number
-  ): Promise<boolean> {
-    const nextStatus: SubscriberStatus = isApprove ? 'APPROVED' : 'REJECTED';
-    const res = await env.DB.prepare(
-      `UPDATE subscribers SET
-         status           = ?,
-         approved_at      = CASE WHEN ? = 1 THEN ? ELSE approved_at END,
-         rejected_at      = CASE WHEN ? = 0 THEN ? ELSE rejected_at END,
-         reviewed_by_id   = ?,
-         reviewed_by_name = ?,
-         reviewed_by_user = ?,
-         updated_at       = ?
-       WHERE id = ? AND status = 'PENDING'`
-    )
-      .bind(
-        nextStatus,
-        isApprove ? 1 : 0,
-        now,
-        isApprove ? 1 : 0,
+  ): Promise<{ outcome: ModerationOutcome; approvedCount: number }> {
+    if (!isApprove) {
+      const batch = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE subscribers SET
+             status           = 'REJECTED',
+             rejected_at      = ?,
+             reviewed_by_id   = ?,
+             reviewed_by_name = ?,
+             reviewed_by_user = ?,
+             updated_at       = ?
+           WHERE id = ? AND status = 'PENDING'`
+        ).bind(now, reviewer.id, reviewer.name, reviewer.username, now, targetUserId),
+        env.DB.prepare("SELECT COUNT(*) AS cnt FROM subscribers WHERE status = 'APPROVED'"),
+      ]);
+      const changed = Number(batch[0]?.meta?.changes || 0) > 0;
+      const cntRow = (batch[1]?.results?.[0] || {}) as { cnt?: number };
+      return {
+        outcome: changed ? 'REJECTED' : 'ALREADY_PROCESSED',
+        approvedCount: Number(cntRow.cnt || 0),
+      };
+    }
+
+    const batch = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE subscribers SET
+           status           = 'APPROVED',
+           approved_at      = ?,
+           reviewed_by_id   = ?,
+           reviewed_by_name = ?,
+           reviewed_by_user = ?,
+           updated_at       = ?
+         WHERE id = ?
+           AND status = 'PENDING'
+           AND (SELECT COUNT(*) FROM subscribers WHERE status = 'APPROVED') < ?`
+      ).bind(
         now,
         reviewer.id,
         reviewer.name,
         reviewer.username,
         now,
-        targetUserId
-      )
-      .run();
+        targetUserId,
+        CONFIG.MAX_APPROVED_SUBSCRIBERS
+      ),
+      env.DB.prepare("SELECT COUNT(*) AS cnt FROM subscribers WHERE status = 'APPROVED'"),
+      env.DB.prepare('SELECT status FROM subscribers WHERE id = ?').bind(targetUserId),
+    ]);
 
-    return Number(res.meta.changes || 0) > 0;
+    const changed = Number(batch[0]?.meta?.changes || 0) > 0;
+    const cntRow = (batch[1]?.results?.[0] || {}) as { cnt?: number };
+    const statusRow = (batch[2]?.results?.[0] || null) as { status?: string } | null;
+    const approvedCount = Number(cntRow.cnt || 0);
+
+    if (changed) {
+      return { outcome: 'APPROVED', approvedCount };
+    }
+    if (statusRow?.status === 'PENDING' && approvedCount >= CONFIG.MAX_APPROVED_SUBSCRIBERS) {
+      return { outcome: 'CAPACITY_REACHED', approvedCount };
+    }
+    return { outcome: 'ALREADY_PROCESSED', approvedCount };
+  },
+
+  /**
+   * Atomically restores a previously approved BLOCKED subscriber back to APPROVED
+   * only if the 1,000-member capacity ceiling has room.
+   */
+  async restoreBlockedUserAtomic(env: Env, chatId: number): Promise<RejoinOutcome> {
+    const now = Date.now();
+    const batch = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE subscribers
+         SET status = 'APPROVED', updated_at = ?
+         WHERE id = ?
+           AND status = 'BLOCKED'
+           AND approved_at IS NOT NULL
+           AND (SELECT COUNT(*) FROM subscribers WHERE status = 'APPROVED') < ?`
+      ).bind(now, Number(chatId), CONFIG.MAX_APPROVED_SUBSCRIBERS),
+      env.DB.prepare('SELECT status, approved_at FROM subscribers WHERE id = ?').bind(Number(chatId)),
+    ]);
+
+    if (Number(batch[0]?.meta?.changes || 0) > 0) {
+      return 'RESTORED';
+    }
+    const row = (batch[1]?.results?.[0] || null) as { status?: string; approved_at?: number | null } | null;
+    if (row?.status === 'BLOCKED' && row.approved_at) {
+      return 'CAPACITY_REACHED';
+    }
+    return 'NOT_ELIGIBLE';
   },
 
   async updateUserStatus(env: Env, chatId: number, status: SubscriberStatus): Promise<void> {
@@ -410,25 +530,10 @@ export const Repository = {
 
   async getSharingDestination(env: Env): Promise<SharingDestinationRecord | null> {
     try {
-      const row = await env.DB.prepare(
-        'SELECT chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at FROM sharing_destination WHERE id = 1'
-      ).first<{
-        chat_id: string;
-        chat_title: string;
-        chat_type: string;
-        chat_username: string;
-        configured_by_id: number;
-        updated_at: number;
-      }>();
-      if (!row || !row.chat_id) return null;
-      return {
-        chatId: String(row.chat_id),
-        chatTitle: String(row.chat_title || 'Destination'),
-        chatType: String(row.chat_type || 'unknown'),
-        chatUsername: String(row.chat_username || ''),
-        configuredById: Number(row.configured_by_id || 0),
-        updatedAt: Number(row.updated_at || 0),
-      };
+      const row = await env.DB.prepare('SELECT * FROM sharing_destination WHERE id = 1').first<
+        Record<string, unknown>
+      >();
+      return rowToMirrorDestination(row);
     } catch {
       // Graceful fallback if migration 0002 has not been applied yet
       return null;
@@ -437,29 +542,90 @@ export const Repository = {
 
   async setSharingDestination(
     env: Env,
-    dest: Omit<SharingDestinationRecord, 'updatedAt'>
+    dest: {
+      chatId: string;
+      chatTitle: string;
+      chatType: string;
+      chatUsername: string;
+      configuredById: number;
+    }
   ): Promise<void> {
-    await env.DB.prepare(
-      `INSERT INTO sharing_destination
-         (id, chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at)
-       VALUES (1, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         chat_id          = excluded.chat_id,
-         chat_title       = excluded.chat_title,
-         chat_type        = excluded.chat_type,
-         chat_username    = excluded.chat_username,
-         configured_by_id = excluded.configured_by_id,
-         updated_at       = excluded.updated_at`
-    )
-      .bind(
-        dest.chatId,
-        dest.chatTitle,
-        dest.chatType,
-        dest.chatUsername,
-        dest.configuredById,
-        Date.now()
+    const now = Date.now();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO sharing_destination
+           (id, chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at,
+            is_enabled, total_broadcasts, total_items_delivered, total_failures,
+            last_delivery_status, last_delivery_items, last_delivery_expected, last_delivery_at, last_error)
+         VALUES (1, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, '', 0, 0, 0, '')
+         ON CONFLICT(id) DO UPDATE SET
+           chat_id                = excluded.chat_id,
+           chat_title             = excluded.chat_title,
+           chat_type              = excluded.chat_type,
+           chat_username          = excluded.chat_username,
+           configured_by_id       = excluded.configured_by_id,
+           updated_at             = excluded.updated_at,
+           is_enabled             = 1,
+           total_broadcasts       = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.total_broadcasts ELSE 0 END,
+           total_items_delivered  = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.total_items_delivered ELSE 0 END,
+           total_failures         = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.total_failures ELSE 0 END,
+           last_delivery_status   = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.last_delivery_status ELSE '' END,
+           last_delivery_items    = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.last_delivery_items ELSE 0 END,
+           last_delivery_expected = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.last_delivery_expected ELSE 0 END,
+           last_delivery_at       = CASE WHEN sharing_destination.chat_id = excluded.chat_id THEN sharing_destination.last_delivery_at ELSE 0 END,
+           last_error             = ''`
       )
-      .run();
+        .bind(
+          dest.chatId,
+          dest.chatTitle,
+          dest.chatType,
+          dest.chatUsername,
+          dest.configuredById,
+          now
+        )
+        .run();
+    } catch {
+      // Fallback for databases that have 0002 applied but not 0003 yet
+      await env.DB.prepare(
+        `INSERT INTO sharing_destination
+           (id, chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           chat_id          = excluded.chat_id,
+           chat_title       = excluded.chat_title,
+           chat_type        = excluded.chat_type,
+           chat_username    = excluded.chat_username,
+           configured_by_id = excluded.configured_by_id,
+           updated_at       = excluded.updated_at`
+      )
+        .bind(
+          dest.chatId,
+          dest.chatTitle,
+          dest.chatType,
+          dest.chatUsername,
+          dest.configuredById,
+          now
+        )
+        .run();
+    }
+  },
+
+  async setMirrorEnabled(env: Env, enabled: boolean): Promise<SharingDestinationRecord | null> {
+    const now = Date.now();
+    try {
+      await env.DB.prepare(
+        `UPDATE sharing_destination
+         SET is_enabled = ?,
+             last_error = CASE WHEN ? = 1 THEN '' ELSE last_error END,
+             updated_at = ?
+         WHERE id = 1`
+      )
+        .bind(enabled ? 1 : 0, enabled ? 1 : 0, now)
+        .run();
+    } catch {
+      // Migration 0003 not applied yet; return current record gracefully
+    }
+    return this.getSharingDestination(env);
   },
 
   async clearSharingDestination(env: Env): Promise<boolean> {
@@ -473,33 +639,14 @@ export const Repository = {
     try {
       const batchResults = await env.DB.batch([
         env.DB.prepare("SELECT COUNT(*) AS cnt FROM subscribers WHERE status = 'APPROVED'"),
-        env.DB.prepare(
-          'SELECT chat_id, chat_title, chat_type, chat_username, configured_by_id, updated_at FROM sharing_destination WHERE id = 1'
-        ),
+        env.DB.prepare('SELECT * FROM sharing_destination WHERE id = 1'),
       ]);
       const cntRow = (batchResults[0]?.results?.[0] || {}) as { cnt?: number };
-      const destRow = (batchResults[1]?.results?.[0] || null) as {
-        chat_id?: string;
-        chat_title?: string;
-        chat_type?: string;
-        chat_username?: string;
-        configured_by_id?: number;
-        updated_at?: number;
-      } | null;
+      const destRow = (batchResults[1]?.results?.[0] || null) as Record<string, unknown> | null;
 
       return {
         approvedCount: Number(cntRow.cnt || 0),
-        destination:
-          destRow && destRow.chat_id
-            ? {
-                chatId: String(destRow.chat_id),
-                chatTitle: String(destRow.chat_title || 'Destination'),
-                chatType: String(destRow.chat_type || 'unknown'),
-                chatUsername: String(destRow.chat_username || ''),
-                configuredById: Number(destRow.configured_by_id || 0),
-                updatedAt: Number(destRow.updated_at || 0),
-              }
-            : null,
+        destination: rowToMirrorDestination(destRow),
       };
     } catch {
       return { approvedCount: await this.countApprovedUsers(env), destination: null };
@@ -568,8 +715,8 @@ export const Repository = {
       );
     }
 
-    if (stmts.length > 0) {
-      await env.DB.batch(stmts);
+    for (let i = 0; i < stmts.length; i += CONFIG.MAX_D1_BATCH_STATEMENTS) {
+      await env.DB.batch(stmts.slice(i, i + CONFIG.MAX_D1_BATCH_STATEMENTS));
     }
   },
 
@@ -714,24 +861,93 @@ export const Repository = {
   },
 
   async logCompletedBroadcast(env: Env, data: BroadcastLogInput): Promise<void> {
-    await env.DB.prepare(
-      `INSERT INTO broadcast_log
-         (source_id, source_title, item_count, subscriber_count,
-          delivered_count, failed_count, blocked_count, elapsed, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
+    const now = Date.now();
+    const mirror = data.mirror;
+    const mirrorStatus: MirrorDeliveryStatus = mirror?.status || 'NONE';
+
+    const stmts: D1PreparedStatement[] = [
+      env.DB.prepare(
+        `INSERT INTO broadcast_log
+           (source_id, source_title, item_count, subscriber_count, reached_subscribers,
+            delivered_count, failed_count, blocked_count, elapsed, completed_at,
+            mirror_chat_id, mirror_chat_title, mirror_status,
+            mirror_delivered_count, mirror_failed_count, mirror_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
         data.sourceId,
         data.sourceTitle,
         data.itemCount,
         data.subscriberCount,
+        data.reachedSubscribers,
         data.deliveredCount,
         data.failedCount,
         data.blockedCount,
         data.elapsed,
-        Date.now()
+        now,
+        mirror?.chatId || '',
+        mirror?.chatTitle || '',
+        mirrorStatus,
+        mirror?.deliveredCount || 0,
+        mirror?.failedCount || 0,
+        mirror?.error || ''
+      ),
+    ];
+
+    if (mirror && mirror.chatId && mirrorStatus !== 'NONE') {
+      const incBroadcasts = mirrorStatus === 'DELIVERED' || mirrorStatus === 'PARTIAL' ? 1 : 0;
+      const incFailures = mirrorStatus === 'FAILED' || mirrorStatus === 'PARTIAL' ? 1 : 0;
+      const incItems = mirrorStatus === 'DELIVERED' || mirrorStatus === 'PARTIAL' ? mirror.deliveredCount : 0;
+      const clearError = mirrorStatus === 'DELIVERED' || mirrorStatus === 'PAUSED';
+
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE sharing_destination SET
+             total_broadcasts       = COALESCE(total_broadcasts, 0) + ?,
+             total_items_delivered  = COALESCE(total_items_delivered, 0) + ?,
+             total_failures         = COALESCE(total_failures, 0) + ?,
+             last_delivery_status   = ?,
+             last_delivery_items    = ?,
+             last_delivery_expected = ?,
+             last_delivery_at       = ?,
+             last_error             = ?
+           WHERE id = 1 AND chat_id = ?`
+        ).bind(
+          incBroadcasts,
+          incItems,
+          incFailures,
+          mirrorStatus,
+          mirror.deliveredCount,
+          data.itemCount,
+          now,
+          clearError ? '' : mirror.error,
+          mirror.chatId
+        )
+      );
+    }
+
+    try {
+      await env.DB.batch(stmts);
+    } catch {
+      // Graceful fallback for databases not yet migrated to 0003
+      await env.DB.prepare(
+        `INSERT INTO broadcast_log
+           (source_id, source_title, item_count, subscriber_count,
+            delivered_count, failed_count, blocked_count, elapsed, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run();
+        .bind(
+          data.sourceId,
+          data.sourceTitle,
+          data.itemCount,
+          data.subscriberCount,
+          data.deliveredCount,
+          data.failedCount,
+          data.blockedCount,
+          data.elapsed,
+          now
+        )
+        .run();
+    }
   },
 
   /**
@@ -742,7 +958,7 @@ export const Repository = {
     const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
     const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
 
-    const batchResults = await env.DB.batch([
+    const baseStatements = [
       env.DB.prepare('SELECT status, COUNT(*) AS cnt FROM subscribers GROUP BY status'),
       env.DB.prepare(
         `SELECT
@@ -768,7 +984,19 @@ export const Repository = {
       env.DB.prepare(
         "SELECT COUNT(*) AS cnt FROM telemetry_events WHERE event_type = 'UNBLOCK_REJOIN' AND created_at > ?"
       ).bind(sevenDaysAgo),
-    ]);
+    ];
+
+    let batchResults: D1Result[];
+    let mirrorRow: Record<string, unknown> | null = null;
+    try {
+      batchResults = await env.DB.batch([
+        ...baseStatements,
+        env.DB.prepare('SELECT * FROM sharing_destination WHERE id = 1'),
+      ]);
+      mirrorRow = ((batchResults[7]?.results || [])[0] || null) as Record<string, unknown> | null;
+    } catch {
+      batchResults = await env.DB.batch(baseStatements);
+    }
 
     const statusCounts: Record<string, number> = {};
     const statusRows = (batchResults[0]?.results || []) as Array<{ status: string; cnt: number }>;
@@ -777,7 +1005,7 @@ export const Repository = {
     }
 
     const agg = ((batchResults[1]?.results || [])[0] || {}) as Record<string, number>;
-    const lastRow = ((batchResults[2]?.results || [])[0] || null) as Record<string, number> | null;
+    const lastRow = ((batchResults[2]?.results || [])[0] || null) as Record<string, unknown> | null;
     const r7 = ((batchResults[3]?.results || [])[0] || {}) as { cnt?: number };
     const r30 = ((batchResults[4]?.results || [])[0] || {}) as { cnt?: number };
     const churn7 = ((batchResults[5]?.results || [])[0] || {}) as { cnt?: number };
@@ -796,12 +1024,18 @@ export const Repository = {
       reactions30d: Number(r30.cnt || 0),
       churns7d: Number(churn7.cnt || 0),
       rejoins7d: Number(rejoin7.cnt || 0),
+      mirror: rowToMirrorDestination(mirrorRow),
       lastBroadcast:
         lastRow && lastRow.completed_at
           ? {
               completedAt: Number(lastRow.completed_at),
               deliveredCount: Number(lastRow.delivered_count || 0),
               failedCount: Number(lastRow.failed_count || 0),
+              reachedSubscribers: Number(lastRow.reached_subscribers || 0),
+              mirrorStatus: String(lastRow.mirror_status || 'NONE') as MirrorDeliveryStatus,
+              mirrorDeliveredCount: Number(lastRow.mirror_delivered_count || 0),
+              mirrorFailedCount: Number(lastRow.mirror_failed_count || 0),
+              mirrorChatTitle: String(lastRow.mirror_chat_title || ''),
             }
           : null,
     };
@@ -816,7 +1050,7 @@ export const Repository = {
     startMs: number,
     endMs: number
   ): Promise<MonthlyReportData> {
-    const batchResults = await env.DB.batch([
+    const commonStatements = [
       env.DB.prepare(
         `SELECT
            SUM(CASE WHEN status = 'APPROVED' THEN 1 ELSE 0 END) AS approved_active,
@@ -833,16 +1067,6 @@ export const Repository = {
              'UNBLOCK_REJOIN', 'CONTENT_REACTION'
            )
          GROUP BY event_type`
-      ).bind(startMs, endMs),
-      env.DB.prepare(
-        `SELECT
-           COUNT(*)                         AS batches_shipped,
-           COALESCE(SUM(item_count), 0)     AS posts_queued,
-           COALESCE(SUM(delivered_count), 0) AS total_deliveries,
-           COALESCE(AVG(elapsed), 0)        AS avg_elapsed_ms,
-           COALESCE(MAX(item_count), 0)     AS largest_drop_items
-         FROM broadcast_log
-         WHERE completed_at >= ? AND completed_at < ?`
       ).bind(startMs, endMs),
       env.DB.prepare(
         `SELECT completed_at, item_count
@@ -862,16 +1086,55 @@ export const Repository = {
          ORDER BY cnt DESC
          LIMIT 3`
       ).bind(startMs, endMs),
-    ]);
+    ];
+
+    let batchResults: D1Result[];
+    let mirrorDestRow: Record<string, unknown> | null = null;
+    try {
+      batchResults = await env.DB.batch([
+        ...commonStatements,
+        env.DB.prepare(
+          `SELECT
+             COUNT(*)                                                               AS batches_shipped,
+             COALESCE(SUM(item_count), 0)                                           AS posts_queued,
+             COALESCE(SUM(delivered_count), 0)                                      AS total_deliveries,
+             COALESCE(AVG(elapsed), 0)                                              AS avg_elapsed_ms,
+             COALESCE(MAX(item_count), 0)                                           AS largest_drop_items,
+             COALESCE(SUM(CASE WHEN mirror_status = 'DELIVERED' THEN 1 ELSE 0 END), 0) AS mirror_delivered,
+             COALESCE(SUM(CASE WHEN mirror_status = 'PARTIAL' THEN 1 ELSE 0 END), 0)   AS mirror_partial,
+             COALESCE(SUM(CASE WHEN mirror_status = 'FAILED' THEN 1 ELSE 0 END), 0)    AS mirror_failed,
+             COALESCE(SUM(CASE WHEN mirror_status = 'PAUSED' THEN 1 ELSE 0 END), 0)    AS mirror_paused,
+             COALESCE(SUM(mirror_delivered_count), 0)                                  AS mirror_items
+           FROM broadcast_log
+           WHERE completed_at >= ? AND completed_at < ?`
+        ).bind(startMs, endMs),
+        env.DB.prepare('SELECT * FROM sharing_destination WHERE id = 1'),
+      ]);
+      mirrorDestRow = ((batchResults[5]?.results || [])[0] || null) as Record<string, unknown> | null;
+    } catch {
+      batchResults = await env.DB.batch([
+        ...commonStatements,
+        env.DB.prepare(
+          `SELECT
+             COUNT(*)                         AS batches_shipped,
+             COALESCE(SUM(item_count), 0)     AS posts_queued,
+             COALESCE(SUM(delivered_count), 0) AS total_deliveries,
+             COALESCE(AVG(elapsed), 0)        AS avg_elapsed_ms,
+             COALESCE(MAX(item_count), 0)     AS largest_drop_items
+           FROM broadcast_log
+           WHERE completed_at >= ? AND completed_at < ?`
+        ).bind(startMs, endMs),
+      ]);
+    }
 
     const subRow = ((batchResults[0]?.results || [])[0] || {}) as Record<string, number>;
     const evRows = (batchResults[1]?.results || []) as Array<{ event_type: string; cnt: number }>;
-    const bcastRow = ((batchResults[2]?.results || [])[0] || {}) as Record<string, number>;
-    const latestRow = ((batchResults[3]?.results || [])[0] || null) as {
+    const latestRow = ((batchResults[2]?.results || [])[0] || null) as {
       completed_at?: number;
       item_count?: number;
     } | null;
-    const emojiRows = (batchResults[4]?.results || []) as Array<{ emoji: string; cnt: number }>;
+    const emojiRows = (batchResults[3]?.results || []) as Array<{ emoji: string; cnt: number }>;
+    const bcastRow = ((batchResults[4]?.results || [])[0] || {}) as Record<string, number>;
 
     const evMap: Record<string, number> = {};
     for (const r of evRows) {
@@ -903,6 +1166,12 @@ export const Repository = {
         emoji: String(r.emoji),
         count: Number(r.cnt || 0),
       })),
+      mirrorBatchesDelivered: Number(bcastRow.mirror_delivered || 0),
+      mirrorBatchesPartial: Number(bcastRow.mirror_partial || 0),
+      mirrorBatchesFailed: Number(bcastRow.mirror_failed || 0),
+      mirrorBatchesPaused: Number(bcastRow.mirror_paused || 0),
+      mirrorItemsDelivered: Number(bcastRow.mirror_items || 0),
+      mirrorDestination: rowToMirrorDestination(mirrorDestRow),
     };
   },
 
@@ -912,21 +1181,38 @@ export const Repository = {
    */
   async getBackupTables(env: Env): Promise<BackupTableDump> {
     const cap = CONFIG.MAX_BACKUP_ROWS_PER_TABLE;
-    const batchResults = await env.DB.batch([
-      env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
-      env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
-      env.DB.prepare('SELECT * FROM sharing_destination ORDER BY id ASC'),
-      env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
-      env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
-    ]);
+    try {
+      const batchResults = await env.DB.batch([
+        env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
+        env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
+        env.DB.prepare('SELECT * FROM sharing_destination ORDER BY id ASC'),
+        env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
+        env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
+      ]);
 
-    return {
-      subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
-      sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
-      sharingDestination: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
-      reviewCards: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
-      broadcastLog: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
-    };
+      return {
+        subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
+        sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
+        sharingDestination: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
+        reviewCards: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+        broadcastLog: (batchResults[4]?.results || []) as Array<Record<string, unknown>>,
+      };
+    } catch {
+      const batchResults = await env.DB.batch([
+        env.DB.prepare('SELECT * FROM subscribers ORDER BY id ASC LIMIT ?').bind(cap),
+        env.DB.prepare('SELECT * FROM source_config ORDER BY id ASC'),
+        env.DB.prepare('SELECT * FROM review_cards ORDER BY subscriber_id ASC, admin_id ASC LIMIT ?').bind(cap),
+        env.DB.prepare('SELECT * FROM broadcast_log ORDER BY id ASC LIMIT ?').bind(cap),
+      ]);
+
+      return {
+        subscribers: (batchResults[0]?.results || []) as Array<Record<string, unknown>>,
+        sourceConfig: (batchResults[1]?.results || []) as Array<Record<string, unknown>>,
+        sharingDestination: [],
+        reviewCards: (batchResults[2]?.results || []) as Array<Record<string, unknown>>,
+        broadcastLog: (batchResults[3]?.results || []) as Array<Record<string, unknown>>,
+      };
+    }
   },
 
   /**

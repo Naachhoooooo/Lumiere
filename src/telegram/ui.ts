@@ -1,5 +1,5 @@
 // ============================================================================
-// LUMIERE V12.1 — UI BUILDERS & ADMIN PANEL SYNC
+// LUMIERE V12.2 — UI BUILDERS, CAPACITY BARS & MIRROR SETTINGS PANELS
 // ============================================================================
 
 import {
@@ -17,6 +17,8 @@ import type {
 } from '../types/telegram';
 import type {
   InsightsData,
+  MirrorBroadcastOutcome,
+  MirrorDeliveryStatus,
   SharingDestinationRecord,
   SourceInfo,
   SubscriberRecord,
@@ -46,6 +48,7 @@ export interface ActiveJobSnapshot {
   sourceTitle: string;
   totalItems: number;
   totalSubscribers: number;
+  reachedSubscribers: number;
   sentCount: number;
   failedCount: number;
   blockedCount: number;
@@ -53,6 +56,20 @@ export interface ActiveJobSnapshot {
   status: string;
   startedAt: number;
   queuedJobsCount: number;
+  mirrorChatTitle?: string;
+  mirrorStatus?: MirrorDeliveryStatus | 'PENDING';
+  mirrorSentCount?: number;
+}
+
+export interface BroadcastCompletionSummaryInput {
+  totalItems: number;
+  totalSubscribers: number;
+  reachedSubscribers: number;
+  sentCount: number;
+  failedCount: number;
+  blockedCount: number;
+  elapsedMs: number;
+  mirror?: MirrorBroadcastOutcome | null;
 }
 
 /**
@@ -93,6 +110,52 @@ export function buildProgressBar(completed: number, total: number, width = 10): 
   return `${'█'.repeat(filled)}${'░'.repeat(width - filled)} ${pct}%`;
 }
 
+/**
+ * Renders the 1,000-member hard capacity progress bar with clear status cues.
+ */
+export function buildCapacityProgressLine(
+  approvedCount: number,
+  maxCapacity: number = CONFIG.MAX_APPROVED_SUBSCRIBERS
+): string {
+  const safeApproved = Math.max(0, approvedCount);
+  const remaining = Math.max(0, maxCapacity - safeApproved);
+  const bar = buildProgressBar(safeApproved, maxCapacity);
+  const statusTag =
+    safeApproved >= maxCapacity
+      ? ' · 🔴 <b>FULL</b>'
+      : safeApproved >= Math.floor(maxCapacity * CONFIG.CAPACITY_WARN_RATIO)
+        ? ` · ⚠️ ${remaining} left`
+        : ` · ${remaining.toLocaleString()} open`;
+
+  return `<code>[${bar}]</code> <code>${safeApproved.toLocaleString()} / ${maxCapacity.toLocaleString()}</code>${statusTag}`;
+}
+
+export function formatMirrorHealthLabel(dest: SharingDestinationRecord): string {
+  if (!dest.isEnabled) return 'Paused';
+  if (dest.lastDeliveryStatus === 'DELIVERED') return 'Healthy';
+  if (dest.lastDeliveryStatus === 'PARTIAL') return 'Degraded (Partial)';
+  if (dest.lastDeliveryStatus === 'FAILED') return 'Unreachable / Failed';
+  if (dest.lastDeliveryStatus === 'PAUSED') return 'Ready (Previously Paused)';
+  return 'Ready (No drops yet)';
+}
+
+export function formatMirrorStatusBadge(status: MirrorDeliveryStatus | 'PENDING' | undefined): string {
+  switch (status) {
+    case 'DELIVERED':
+      return '✅ Delivered';
+    case 'PARTIAL':
+      return '⚠️ Partial';
+    case 'FAILED':
+      return '❌ Failed';
+    case 'PAUSED':
+      return '⏸ Skipped (Paused)';
+    case 'PENDING':
+      return '🚀 Delivering';
+    default:
+      return '—';
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Moderator Control Panel (/start, /help) & Overview Cards
 // ----------------------------------------------------------------------------
@@ -105,11 +168,11 @@ export function buildAdminControlPanelText(sourceInfo: SourceInfo): string {
     `• <code>/broadcast_now</code> — Freeze &amp; dispatch immediately\n` +
     `• <code>/cancel</code> — Clear pending collection queue\n` +
     `• <code>/abort</code> — Halt active or queued job\n\n` +
-    `<b>Vault &amp; Analytics</b>\n` +
-    `• <code>/userbase</code> — Userbase &amp; pending queue\n` +
-    `• <code>/insights</code> — Reach, engagement &amp; reactions\n` +
+    `<b>Vault, Mirror &amp; Analytics</b>\n` +
+    `• <code>/userbase</code> — Member capacity &amp; pending queue\n` +
+    `• <code>/insights</code> — Reach, mirror health &amp; reactions\n` +
+    `• <code>/mirror</code> — Mirror Settings &amp; delivery details (alias <code>/config</code>)\n` +
     `• <code>/remove &lt;id | @user&gt;</code> — 2-step subscriber removal\n` +
-    `• <code>/config</code> — Optional sharing group/channel\n` +
     `• <code>/reload</code> — Sync source info &amp; moderators\n\n` +
     `💡 <i>Tip: Forward or upload media directly to this chat to start a broadcast queue anytime.</i>\n\n` +
     `<b>Source:</b> <code>${escapeHtml(sourceInfo.sourceTitle)}</code>\n` +
@@ -126,7 +189,7 @@ export function getAdminControlPanelKeyboard(): InlineKeyboardMarkup {
       ],
       [
         { text: 'Userbase', callback_data: 'panel_users' },
-        { text: 'Configurations', callback_data: 'panel_config' },
+        { text: 'Mirror Settings', callback_data: 'panel_config' },
       ],
       [{ text: 'Reload', callback_data: 'panel_reload' }],
     ],
@@ -145,33 +208,82 @@ export function formatDestinationType(chatType: string | null | undefined): stri
   return 'Unknown';
 }
 
-export function buildConfigPanelText(dest: SharingDestinationRecord | null): string {
-  const currentBlock = dest
-    ? `• <b>Destination Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
-      `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
-      `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
-      (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
-      `• <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>`
-    : `• <b>Destination Name:</b> <i>None configured</i>\n` +
-      `• <b>Type:</b> <i>Group or Channel</i>`;
+export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): string {
+  if (!dest) {
+    return (
+      `<b>Mirror Settings</b>\n\n` +
+      `Mirror every broadcast automatically to <b>one</b> optional group or channel alongside your approved subscribers.\n\n` +
+      `• <b>Mirror Destination:</b> <i>None configured</i>\n` +
+      `• <b>Mirror State:</b> <code>Inactive</code>\n` +
+      `• <b>Supported Targets:</b> <i>Group or Channel</i>\n\n` +
+      `<i>Send <code>/mirror &lt;chat_id&gt;</code> (or <code>/config &lt;chat_id&gt;</code>) or tap <b>Select Mirror Destination</b> below.</i>`
+    );
+  }
+
+  const stateLabel = dest.isEnabled ? 'Active' : 'Paused';
+  const healthLabel = formatMirrorHealthLabel(dest);
+
+  let lastDeliveryLine = '<i>No mirrored broadcasts yet</i>';
+  if (dest.lastDeliveryAt > 0 && dest.lastDeliveryStatus) {
+    const when = getFormattedIST(new Date(dest.lastDeliveryAt));
+    if (dest.lastDeliveryStatus === 'PAUSED') {
+      lastDeliveryLine = `Paused (Skipped · ${when})`;
+    } else {
+      const counts = `${dest.lastDeliveryItems}/${dest.lastDeliveryExpected} items`;
+      lastDeliveryLine = `${formatMirrorStatusBadge(dest.lastDeliveryStatus)} · <code>${counts}</code> (${when})`;
+    }
+  }
+
+  const errorBlock = dest.lastError
+    ? `\n• <b>Last Error:</b> <code>${escapeHtml(dest.lastError.slice(0, 180))}</code>`
+    : '';
 
   return (
-    `<b>Sharing Configuration</b>\n\n` +
-    `Every broadcast is mirrored to at most <b>one</b> optional sharing group or channel alongside your approved subscribers.\n\n` +
-    `${currentBlock}\n\n` +
-    `<i>Send <code>/config &lt;chat_id&gt;</code> or tap <b>Select Destination</b> below.</i>`
+    `<b>Mirror Settings</b>\n\n` +
+    `Broadcasts mirror automatically to this destination alongside your approved subscribers.\n\n` +
+    `<b>Destination</b>\n` +
+    `• <b>Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
+    `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
+    `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
+    (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
+    `• <b>Mirror State:</b> <code>${stateLabel}</code>\n` +
+    `• <b>Health:</b> <code>${healthLabel}</code>\n\n` +
+    `<b>Mirror Delivery Details</b>\n` +
+    `• <b>Last Delivery:</b> ${lastDeliveryLine}\n` +
+    `• <b>Lifetime Mirrored:</b> <code>${dest.totalBroadcasts}</code> drops · <code>${dest.totalItemsDelivered.toLocaleString()}</code> items\n` +
+    `• <b>Failed / Partial Drops:</b> <code>${dest.totalFailures}</code>` +
+    errorBlock +
+    `\n• <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>\n\n` +
+    `<i>Commands: <code>/mirror &lt;chat_id&gt;</code> · <code>/mirror pause</code> · <code>/mirror resume</code> · <code>/mirror clear</code> (alias <code>/config</code>)</i>`
   );
 }
 
-export function getConfigInlineKeyboard(hasDestination: boolean): InlineKeyboardMarkup {
-  const rows: InlineKeyboardMarkup['inline_keyboard'] = [
-    [{ text: 'Select Destination', callback_data: 'cfg_select' }],
-  ];
-  if (hasDestination) {
-    rows.push([{ text: 'Remove Destination', callback_data: 'cfg_clear' }]);
+export const buildConfigPanelText = buildMirrorSettingsText;
+
+export function getMirrorSettingsInlineKeyboard(
+  destOrHasDest: SharingDestinationRecord | boolean | null
+): InlineKeyboardMarkup {
+  if (!destOrHasDest) {
+    return {
+      inline_keyboard: [[{ text: 'Select Mirror Destination', callback_data: 'cfg_select' }]],
+    };
   }
-  return { inline_keyboard: rows };
+
+  const isEnabled = typeof destOrHasDest === 'boolean' ? true : destOrHasDest.isEnabled;
+  const toggleText = isEnabled ? 'Pause Mirror' : 'Resume Mirror';
+
+  return {
+    inline_keyboard: [
+      [{ text: toggleText, callback_data: 'cfg_toggle' }],
+      [
+        { text: 'Change Destination', callback_data: 'cfg_select' },
+        { text: 'Remove Mirror', callback_data: 'cfg_clear' },
+      ],
+    ],
+  };
 }
+
+export const getConfigInlineKeyboard = getMirrorSettingsInlineKeyboard;
 
 /**
  * Native Telegram chat picker (no admin-level access required for groups).
@@ -181,7 +293,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
     keyboard: [
       [
         {
-          text: 'Select Group',
+          text: 'Select Mirror Group',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.GROUP,
             chat_is_channel: false,
@@ -190,7 +302,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
           },
         },
         {
-          text: 'Select Channel',
+          text: 'Select Mirror Channel',
           request_chat: {
             request_id: CONFIG_CHAT_REQUEST_IDS.CHANNEL,
             chat_is_channel: true,
@@ -203,7 +315,7 @@ export function getConfigPickerKeyboard(): ReplyKeyboardMarkup {
     ],
     resize_keyboard: true,
     one_time_keyboard: true,
-    input_field_placeholder: 'Pick a chat or send /config <chat_id>...',
+    input_field_placeholder: 'Pick a mirror chat or send /mirror <chat_id>...',
   };
 }
 
@@ -220,11 +332,37 @@ export function buildInsightsText(data: InsightsData): string {
 
   const lastBroadcastText = data.lastBroadcast
     ? `• <b>Last Drop:</b> ${formatTimeAgo(data.lastBroadcast.completedAt)}\n` +
-      `• <b>Result:</b> <code>${data.lastBroadcast.deliveredCount}</code> delivered · <code>${data.lastBroadcast.failedCount}</code> failed`
+      `• <b>Subscribers:</b> <code>${data.lastBroadcast.deliveredCount}</code> delivered · <code>${data.lastBroadcast.failedCount}</code> failed` +
+      (data.lastBroadcast.reachedSubscribers > 0
+        ? ` (<code>${data.lastBroadcast.reachedSubscribers}</code> reached)`
+        : '') +
+      (data.lastBroadcast.mirrorStatus && data.lastBroadcast.mirrorStatus !== 'NONE'
+        ? `\n• <b>Last Mirror:</b> ${formatMirrorStatusBadge(data.lastBroadcast.mirrorStatus)}` +
+          (data.lastBroadcast.mirrorStatus !== 'PAUSED'
+            ? ` (<code>${data.lastBroadcast.mirrorDeliveredCount}</code> sent` +
+              (data.lastBroadcast.mirrorFailedCount > 0
+                ? ` · <code>${data.lastBroadcast.mirrorFailedCount}</code> failed`
+                : '') +
+              `)`
+            : '')
+        : '')
     : `• <b>Last Drop:</b> <i>None yet</i>`;
+
+  const mirrorSection = data.mirror
+    ? `\n\n<b>Mirror Destination</b>\n` +
+      `• <b>Target:</b> <code>${escapeHtml(data.mirror.chatTitle)}</code> (${formatDestinationType(data.mirror.chatType)})\n` +
+      `• <b>State &amp; Health:</b> <code>${data.mirror.isEnabled ? 'Active' : 'Paused'}</code> · <code>${formatMirrorHealthLabel(data.mirror)}</code>\n` +
+      `• <b>Lifetime Mirrored:</b> <code>${data.mirror.totalBroadcasts}</code> drops · <code>${data.mirror.totalItemsDelivered.toLocaleString()}</code> items` +
+      (data.mirror.totalFailures > 0 ? ` · <code>${data.mirror.totalFailures}</code> failed` : '') +
+      (data.mirror.lastDeliveryAt > 0
+        ? `\n• <b>Last Mirror Drop:</b> ${formatTimeAgo(data.mirror.lastDeliveryAt)} (${formatMirrorStatusBadge(data.mirror.lastDeliveryStatus)})`
+        : '')
+    : `\n\n<b>Mirror Destination</b>\n• <i>Not configured (use <code>/mirror</code> to link one)</i>`;
 
   return (
     `📊 <b>Lumiere Insights</b>\n\n` +
+    `<b>Network Capacity</b>\n` +
+    `${buildCapacityProgressLine(approvedCount)}\n\n` +
     `<b>Audience Health</b>\n` +
     `• 👥 <b>Registered:</b> <code>${total}</code>\n` +
     `• ✅ <b>Active:</b> <code>${approvedCount}</code>\n` +
@@ -239,13 +377,16 @@ export function buildInsightsText(data: InsightsData): string {
     `• 📦 <b>Lifetime Sent:</b> <code>${data.totalDeliveries.toLocaleString()}</code> (${data.totalInteractions.toLocaleString()} interactions)\n` +
     `• ⭐️ <b>Telegram Premium:</b> <code>${data.premiumCount}</code> (${premiumPct}%)\n\n` +
     `<b>Latest Broadcast</b>\n` +
-    lastBroadcastText
+    lastBroadcastText +
+    mirrorSection
   );
 }
 
 export function buildUserbaseText(dir: UserDirectorySummary): string {
   let text =
     `👥 <b>Userbase</b>\n\n` +
+    `<b>Network Capacity</b>\n` +
+    `${buildCapacityProgressLine(dir.approved)}\n\n` +
     `• <b>Total Registered:</b> <code>${dir.total}</code>\n` +
     `• ✅ <b>Active:</b> <code>${dir.approved}</code>\n` +
     `• ⏳ <b>Pending:</b> <code>${dir.pending}</code>\n` +
@@ -271,7 +412,7 @@ export function buildUserbaseText(dir: UserDirectorySummary): string {
 }
 
 // ----------------------------------------------------------------------------
-// Queue Control Panel & Live Job Progress Cards
+// Queue Control Panel, Live Job Progress & Broadcast Completion Cards
 // ----------------------------------------------------------------------------
 
 export function getQueueControlKeyboard(): InlineKeyboardMarkup {
@@ -324,15 +465,62 @@ export function buildActiveJobText(job: ActiveJobSnapshot): string {
   const bar = buildProgressBar(processedDeliveries, expectedDeliveries);
   const statusBadge = job.status === 'QUEUED' ? '🕒 Queued' : '🚀 Dispatching';
 
+  const mirrorLine =
+    job.mirrorStatus && job.mirrorStatus !== 'NONE' && job.mirrorChatTitle
+      ? `\n• 🪞 <b>Mirror:</b> <code>${escapeHtml(job.mirrorChatTitle)}</code> — ${formatMirrorStatusBadge(job.mirrorStatus)}` +
+        (job.mirrorSentCount !== undefined && job.mirrorStatus !== 'PAUSED'
+          ? ` (<code>${job.mirrorSentCount}/${job.totalItems}</code>)`
+          : '')
+      : '';
+
   return (
     `${statusBadge} <b>Broadcast</b>\n\n` +
     `<code>[${bar}]</code>\n\n` +
     `• 📡 <b>Origin:</b> <code>${escapeHtml(job.sourceTitle)}</code>\n` +
     `• 📦 <b>Batch Size:</b> <code>${job.totalItems}</code> item(s)\n` +
-    `• 👥 <b>Subscribers:</b> <code>${job.totalSubscribers}</code>\n` +
+    `• 👥 <b>Subscribers Reached:</b> <code>${job.reachedSubscribers} / ${job.totalSubscribers}</code>\n` +
     `• ✅ <b>Sent:</b> <code>${job.sentCount}</code> · ⚠️ <b>Failed:</b> <code>${job.failedCount}</code> · 🚫 <b>Blocked:</b> <code>${job.blockedCount}</code>\n` +
-    `• 🔁 <b>Retries:</b> <code>${job.retryPending}</code> · 🗂 <b>Queued Behind:</b> <code>${job.queuedJobsCount}</code>\n` +
-    `• ⏱ <b>Elapsed:</b> <code>${elapsedSec}s</code>`
+    `• 🔁 <b>Retries:</b> <code>${job.retryPending}</code> · 🗂 <b>Queued Behind:</b> <code>${job.queuedJobsCount}</code>` +
+    mirrorLine +
+    `\n• ⏱ <b>Elapsed:</b> <code>${elapsedSec}s</code>`
+  );
+}
+
+export function buildBroadcastCompletionText(input: BroadcastCompletionSummaryInput): string {
+  const elapsedDisplay = (Math.max(0, input.elapsedMs) / 1000).toFixed(1);
+  let mirrorBlock = '';
+
+  if (input.mirror && input.mirror.status !== 'NONE' && input.mirror.chatTitle) {
+    const m = input.mirror;
+    let detailLine = '';
+    if (m.status === 'DELIVERED') {
+      detailLine = `• <b>Status:</b> ✅ Delivered (<code>${m.deliveredCount} / ${input.totalItems}</code> items)`;
+    } else if (m.status === 'PARTIAL') {
+      detailLine =
+        `• <b>Status:</b> ⚠️ Partial (<code>${m.deliveredCount} / ${input.totalItems}</code> items · <code>${m.failedCount}</code> failed)` +
+        (m.error ? `\n• <b>Reason:</b> <code>${escapeHtml(m.error.slice(0, 180))}</code>` : '');
+    } else if (m.status === 'FAILED') {
+      detailLine =
+        `• <b>Status:</b> ❌ Failed (<code>0 / ${input.totalItems}</code> items)` +
+        (m.error ? `\n• <b>Reason:</b> <code>${escapeHtml(m.error.slice(0, 180))}</code>` : '');
+    } else if (m.status === 'PAUSED') {
+      detailLine = `• <b>Status:</b> ⏸ Skipped (Mirror Paused)`;
+    }
+
+    mirrorBlock =
+      `\n\n<b>Mirror Delivery</b>\n` +
+      `• <b>Destination:</b> <code>${escapeHtml(m.chatTitle)}</code>\n` +
+      detailLine;
+  }
+
+  return (
+    `✅ <b>Broadcast Complete</b>\n\n` +
+    `• 📦 <b>Items Processed:</b> <code>${input.totalItems} / ${input.totalItems}</code>\n` +
+    `• 👥 <b>Subscribers Reached:</b> <code>${input.reachedSubscribers} / ${input.totalSubscribers}</code>\n` +
+    `• 📬 <b>Subscriber Deliveries:</b> <code>${input.sentCount}</code>\n` +
+    `• ⚠️ <b>Failed / Blocked:</b> <code>${input.failedCount}</code> (${input.blockedCount} blocked)\n` +
+    `• ⏱ <b>Elapsed Time:</b> <code>${elapsedDisplay}s</code>` +
+    mirrorBlock
   );
 }
 
@@ -363,6 +551,23 @@ export async function syncQueuePanelsAcrossAdmins(
 // ----------------------------------------------------------------------------
 // Subscriber Moderation & /remove Cards
 // ----------------------------------------------------------------------------
+
+export function buildSubscriberRequestCardText(
+  chatId: number,
+  fullName: string,
+  username: string,
+  requestedAtMs: number,
+  approvedCount: number
+): string {
+  return (
+    `<b>New Subscriber Request</b>\n\n` +
+    `• 🆔 <b>Telegram ID:</b> <code>${chatId}</code>\n` +
+    `• 👤 <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
+    `• 🔖 <b>Username:</b> <code>${escapeHtml(username || 'N/A')}</code>\n` +
+    `• 📅 <b>Date:</b> <code>${getFormattedIST(new Date(requestedAtMs))}</code>\n` +
+    `• 📈 <b>Capacity:</b> ${buildCapacityProgressLine(approvedCount)}`
+  );
+}
 
 export function buildProcessedSubscriberCardText(user: SubscriberRecord): string {
   const fullName = formatDisplayName(user.firstName, user.lastName);

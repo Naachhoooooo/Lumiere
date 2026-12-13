@@ -2,7 +2,19 @@
 // LUMIERE V12.1 — DURABLE OBJECT SQLITE SCHEMA (Zero-Write Cold Boot Guard)
 // ============================================================================
 
-const CURRENT_DO_SCHEMA_VERSION = 2;
+const CURRENT_DO_SCHEMA_VERSION = 3;
+
+const BROADCAST_JOBS_V3_COLUMNS: readonly string[] = [
+  'ALTER TABLE broadcast_jobs ADD COLUMN reached_subscribers INTEGER NOT NULL DEFAULT 0',
+  "ALTER TABLE broadcast_jobs ADD COLUMN mirror_chat_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE broadcast_jobs ADD COLUMN mirror_chat_title TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE broadcast_jobs ADD COLUMN mirror_status TEXT NOT NULL DEFAULT 'NONE'",
+  'ALTER TABLE broadcast_jobs ADD COLUMN mirror_next_chunk_idx INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE broadcast_jobs ADD COLUMN mirror_attempts INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE broadcast_jobs ADD COLUMN mirror_sent_count INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE broadcast_jobs ADD COLUMN mirror_failed_count INTEGER NOT NULL DEFAULT 0',
+  "ALTER TABLE broadcast_jobs ADD COLUMN mirror_error TEXT NOT NULL DEFAULT ''",
+];
 
 /**
  * Runs DDL only once per schema version using a metadata table + sqlite_master
@@ -56,9 +68,18 @@ export function ensureDoSchema(sql: SqlStorage): void {
       total_items INTEGER NOT NULL,
       total_subscribers INTEGER NOT NULL DEFAULT 0,
       cursor_subscriber_id INTEGER NOT NULL DEFAULT 0,
+      reached_subscribers INTEGER NOT NULL DEFAULT 0,
       sent_count INTEGER NOT NULL DEFAULT 0,
       failed_count INTEGER NOT NULL DEFAULT 0,
       blocked_count INTEGER NOT NULL DEFAULT 0,
+      mirror_chat_id TEXT NOT NULL DEFAULT '',
+      mirror_chat_title TEXT NOT NULL DEFAULT '',
+      mirror_status TEXT NOT NULL DEFAULT 'NONE',
+      mirror_next_chunk_idx INTEGER NOT NULL DEFAULT 0,
+      mirror_attempts INTEGER NOT NULL DEFAULT 0,
+      mirror_sent_count INTEGER NOT NULL DEFAULT 0,
+      mirror_failed_count INTEGER NOT NULL DEFAULT 0,
+      mirror_error TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'QUEUED',
       panel_messages_json TEXT NOT NULL DEFAULT '[]',
       started_at INTEGER NOT NULL DEFAULT 0,
@@ -89,7 +110,18 @@ export function ensureDoSchema(sql: SqlStorage): void {
       id INTEGER PRIMARY KEY CHECK (id = 1),
       version INTEGER NOT NULL
     );
-
-    INSERT OR REPLACE INTO do_schema_meta (id, version) VALUES (1, ${CURRENT_DO_SCHEMA_VERSION});
   `);
+
+  // Safe idempotent column additions when upgrading an existing v1/v2 Durable Object
+  for (const alterSql of BROADCAST_JOBS_V3_COLUMNS) {
+    try {
+      sql.exec(alterSql);
+    } catch {
+      // Column already exists on fresh or previously upgraded DOs
+    }
+  }
+
+  sql.exec(
+    `INSERT OR REPLACE INTO do_schema_meta (id, version) VALUES (1, ${CURRENT_DO_SCHEMA_VERSION})`
+  );
 }

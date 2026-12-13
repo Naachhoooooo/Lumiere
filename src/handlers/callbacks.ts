@@ -16,6 +16,7 @@ import { TelegramAPI } from '../telegram/client';
 import {
   broadcastToAdmins,
   buildActiveJobText,
+  buildCapacityProgressLine,
   buildConfigPanelText,
   buildProcessedSubscriberCardKeyboard,
   buildProcessedSubscriberCardText,
@@ -23,6 +24,7 @@ import {
   buildRemoveConfirmKeyboard,
   buildRemoveConfirmText,
   buildRemoveReceiptText,
+  buildSubscriberRequestCardText,
   getConfigInlineKeyboard,
   getConfigPickerKeyboard,
   getLiveJobControlKeyboard,
@@ -118,12 +120,14 @@ async function handleAccessRequestCallback(
     ],
   };
   const fullName = formatDisplayName(firstName, lastName);
-  const modNotice =
-    `<b>New Subscriber Request</b>\n\n` +
-    `• 🆔 <b>Telegram ID:</b> <code>${chatId}</code>\n` +
-    `• 👤 <b>Name:</b> <code>${escapeHtml(fullName)}</code>\n` +
-    `• 🔖 <b>Username:</b> <code>${escapeHtml(username || 'N/A')}</code>\n` +
-    `• 📅 <b>Date:</b> <code>${getFormattedIST(new Date(now))}</code>`;
+  const approvedCount = await Repository.countApprovedUsers(env);
+  const modNotice = buildSubscriberRequestCardText(
+    chatId,
+    fullName,
+    username,
+    now,
+    approvedCount
+  );
 
   const cards = await broadcastToAdmins(env, modNotice, modKeyboard);
   if (cards.length > 0) {
@@ -273,13 +277,23 @@ async function handleModerationCallback(
     username: formatTelegramHandle(from.username) || 'N/A',
   };
 
-  const wonTransition = await Repository.processPendingModerationAtomic(
+  const { outcome, approvedCount } = await Repository.processPendingModerationAtomic(
     env,
     targetUserId,
     isApprove,
     reviewer,
     now
   );
+
+  if (outcome === 'CAPACITY_REACHED') {
+    await TelegramAPI.answerCallbackQuery(
+      env,
+      queryId,
+      `Network capacity full (${approvedCount}/${CONFIG.MAX_APPROVED_SUBSCRIBERS}). Remove an inactive subscriber via /remove before approving new requests.`,
+      true
+    );
+    return;
+  }
 
   const updatedUser = await Repository.getUser(env, targetUserId);
   if (!updatedUser) {
@@ -290,7 +304,7 @@ async function handleModerationCallback(
   const updatedCardHtml = buildProcessedSubscriberCardText(updatedUser);
   const updatedCardKeyboard = buildProcessedSubscriberCardKeyboard(updatedUser);
 
-  if (!wonTransition) {
+  if (outcome === 'ALREADY_PROCESSED') {
     const rev = updatedUser.reviewedBy || { name: 'Moderator', username: 'N/A', id: 'N/A' };
     await TelegramAPI.answerCallbackQuery(
       env,
@@ -328,6 +342,22 @@ async function handleModerationCallback(
       ? `<b>Access Approved</b>\n\nYour account is now active on the network. You will automatically receive new releases and updates here.`
       : `<b>Access Declined</b>\n\nYour request to join this distribution network was not approved by the moderators.`
   );
+
+  if (isApprove && CONFIG.CAPACITY_ALERT_MILESTONES.includes(approvedCount)) {
+    const isFull = approvedCount >= CONFIG.MAX_APPROVED_SUBSCRIBERS;
+    const alertTitle = isFull
+      ? '🔴 <b>Network Capacity Reached</b>'
+      : '⚠️ <b>Network Capacity Alert</b>';
+    const alertBody = isFull
+      ? `The subscriber vault has reached its hard limit. New approvals are paused until a slot is freed via <code>/remove</code>.`
+      : `Your active subscriber count is approaching the <code>${CONFIG.MAX_APPROVED_SUBSCRIBERS.toLocaleString()}</code>-member limit.`;
+    ctx.waitUntil(
+      broadcastToAdmins(
+        env,
+        `${alertTitle}\n\n${buildCapacityProgressLine(approvedCount)}\n\n${alertBody}`
+      )
+    );
+  }
 }
 
 async function handleQueueControlCallback(env: Env, cq: TgCallbackQuery): Promise<void> {
@@ -469,7 +499,7 @@ async function handleAdminPanelCallback(env: Env, cq: TgCallbackQuery): Promise<
     return;
   }
 
-  if (data === 'panel_config') {
+  if (data === 'panel_config' || data === 'panel_mirror') {
     await executeConfigCommand(env, adminId);
     return;
   }
@@ -489,20 +519,49 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
     await TelegramAPI.sendMessage(
       env,
       adminId,
-      `<b>Select Sharing Destination</b>\n\nChoose a group or channel below, or send <code>/config &lt;chat_id&gt;</code>.`,
+      `<b>Select Mirror Destination</b>\n\nChoose a group or channel below, or send <code>/mirror &lt;chat_id&gt;</code>.`,
       getConfigPickerKeyboard()
+    );
+    return;
+  }
+
+  if (data === 'cfg_toggle') {
+    const existing = await Repository.getSharingDestination(env);
+    if (!existing) {
+      await TelegramAPI.answerCallbackQuery(env, queryId, 'No mirror destination configured.', true);
+      await editCallbackMessage(
+        env,
+        message,
+        buildConfigPanelText(null),
+        getConfigInlineKeyboard(null)
+      );
+      return;
+    }
+
+    const nextEnabled = !existing.isEnabled;
+    const updated = await Repository.setMirrorEnabled(env, nextEnabled);
+    await TelegramAPI.answerCallbackQuery(
+      env,
+      queryId,
+      nextEnabled ? 'Mirror resumed.' : 'Mirror paused.'
+    );
+    await editCallbackMessage(
+      env,
+      message,
+      buildConfigPanelText(updated),
+      getConfigInlineKeyboard(updated)
     );
     return;
   }
 
   if (data === 'cfg_clear') {
     await Repository.clearSharingDestination(env);
-    await TelegramAPI.answerCallbackQuery(env, queryId, 'Sharing destination removed.');
+    await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination removed.');
     await editCallbackMessage(
       env,
       message,
       buildConfigPanelText(null),
-      getConfigInlineKeyboard(false)
+      getConfigInlineKeyboard(null)
     );
   }
 }

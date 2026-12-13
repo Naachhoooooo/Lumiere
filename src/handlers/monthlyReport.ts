@@ -16,6 +16,7 @@ import {
   type MonthlyReportData,
 } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
+import { buildCapacityProgressLine, formatMirrorHealthLabel } from '../telegram/ui';
 
 /**
  * Escapes a JS value into a strictly valid SQLite literal.
@@ -123,7 +124,16 @@ export function buildD1BackupSql(
     `  chat_type TEXT NOT NULL DEFAULT 'unknown',`,
     `  chat_username TEXT NOT NULL DEFAULT '',`,
     `  configured_by_id INTEGER DEFAULT 0,`,
-    `  updated_at INTEGER NOT NULL DEFAULT 0`,
+    `  updated_at INTEGER NOT NULL DEFAULT 0,`,
+    `  is_enabled INTEGER NOT NULL DEFAULT 1,`,
+    `  total_broadcasts INTEGER NOT NULL DEFAULT 0,`,
+    `  total_items_delivered INTEGER NOT NULL DEFAULT 0,`,
+    `  total_failures INTEGER NOT NULL DEFAULT 0,`,
+    `  last_delivery_status TEXT NOT NULL DEFAULT '',`,
+    `  last_delivery_items INTEGER NOT NULL DEFAULT 0,`,
+    `  last_delivery_expected INTEGER NOT NULL DEFAULT 0,`,
+    `  last_delivery_at INTEGER NOT NULL DEFAULT 0,`,
+    `  last_error TEXT NOT NULL DEFAULT ''`,
     `);`,
     ``,
     `CREATE TABLE IF NOT EXISTS broadcast_log (`,
@@ -132,11 +142,18 @@ export function buildD1BackupSql(
     `  source_title TEXT,`,
     `  item_count INTEGER DEFAULT 0,`,
     `  subscriber_count INTEGER DEFAULT 0,`,
+    `  reached_subscribers INTEGER NOT NULL DEFAULT 0,`,
     `  delivered_count INTEGER DEFAULT 0,`,
     `  failed_count INTEGER DEFAULT 0,`,
     `  blocked_count INTEGER DEFAULT 0,`,
     `  elapsed REAL DEFAULT 0,`,
-    `  completed_at INTEGER NOT NULL`,
+    `  completed_at INTEGER NOT NULL,`,
+    `  mirror_chat_id TEXT NOT NULL DEFAULT '',`,
+    `  mirror_chat_title TEXT NOT NULL DEFAULT '',`,
+    `  mirror_status TEXT NOT NULL DEFAULT 'NONE',`,
+    `  mirror_delivered_count INTEGER NOT NULL DEFAULT 0,`,
+    `  mirror_failed_count INTEGER NOT NULL DEFAULT 0,`,
+    `  mirror_error TEXT NOT NULL DEFAULT ''`,
     `);`,
     `CREATE INDEX IF NOT EXISTS idx_broadcast_log_completed_at ON broadcast_log (completed_at);`,
     ``,
@@ -164,7 +181,12 @@ export function buildD1BackupSql(
   appendInsertStatements(
     lines,
     'sharing_destination',
-    ['id', 'chat_id', 'chat_title', 'chat_type', 'chat_username', 'configured_by_id', 'updated_at'],
+    [
+      'id', 'chat_id', 'chat_title', 'chat_type', 'chat_username', 'configured_by_id', 'updated_at',
+      'is_enabled', 'total_broadcasts', 'total_items_delivered', 'total_failures',
+      'last_delivery_status', 'last_delivery_items', 'last_delivery_expected',
+      'last_delivery_at', 'last_error',
+    ],
     dump.sharingDestination
   );
 
@@ -179,8 +201,10 @@ export function buildD1BackupSql(
     lines,
     'broadcast_log',
     [
-      'id', 'source_id', 'source_title', 'item_count', 'subscriber_count',
+      'id', 'source_id', 'source_title', 'item_count', 'subscriber_count', 'reached_subscribers',
       'delivered_count', 'failed_count', 'blocked_count', 'elapsed', 'completed_at',
+      'mirror_chat_id', 'mirror_chat_title', 'mirror_status',
+      'mirror_delivered_count', 'mirror_failed_count', 'mirror_error',
     ],
     dump.broadcastLog
   );
@@ -208,9 +232,34 @@ export function buildMonthlyReportMessage(
       ? data.topReactions.map((r) => `${escapeHtml(r.emoji)} ${r.count}`).join(' · ')
       : 'None';
 
+  const mirrorAttempted =
+    data.mirrorBatchesDelivered + data.mirrorBatchesPartial + data.mirrorBatchesFailed;
+  const mirrorSuccessRate =
+    mirrorAttempted > 0
+      ? `${((data.mirrorBatchesDelivered / mirrorAttempted) * 100).toFixed(1)}%`
+      : '—';
+
+  const hasMirrorActivity = mirrorAttempted > 0 || data.mirrorBatchesPaused > 0;
+  let mirrorSection = '';
+  if (data.mirrorDestination || hasMirrorActivity) {
+    const destLine = data.mirrorDestination
+      ? `• 🎯 <b>Destination:</b> <code>${escapeHtml(data.mirrorDestination.chatTitle)}</code> (${data.mirrorDestination.isEnabled ? 'Active' : 'Paused'} · ${formatMirrorHealthLabel(data.mirrorDestination)})\n`
+      : '';
+    mirrorSection =
+      `\n\n🪞 <b>Mirror Delivery</b>\n` +
+      destLine +
+      `• ✅ <b>Mirrored Drops:</b> ${data.mirrorBatchesDelivered} delivered` +
+      (data.mirrorBatchesPartial > 0 ? ` · ${data.mirrorBatchesPartial} partial` : '') +
+      (data.mirrorBatchesFailed > 0 ? ` · ${data.mirrorBatchesFailed} failed` : '') +
+      (data.mirrorBatchesPaused > 0 ? ` · ${data.mirrorBatchesPaused} paused` : '') +
+      `\n` +
+      `• 📦 <b>Items Mirrored:</b> ${data.mirrorItemsDelivered.toLocaleString()} (Success Rate: ${mirrorSuccessRate})`;
+  }
+
   return (
     `📅 <b>Lumiere Monthly Report — ${escapeHtml(monthLabel)}</b>\n\n` +
     `👥 <b>Audience</b>\n` +
+    `• 📈 <b>Capacity:</b> ${buildCapacityProgressLine(data.approvedActive)}\n` +
     `• ✅ <b>Approved Active:</b> ${data.approvedActive}\n` +
     `• 🆕 <b>New Approvals:</b> ${data.newApprovals}\n` +
     `• 🚫 <b>Blocked:</b> ${data.blockedCount}\n` +
@@ -224,8 +273,9 @@ export function buildMonthlyReportMessage(
     `• 📬 <b>Total Deliveries:</b> ${data.totalDeliveries.toLocaleString()}\n` +
     `• ⚡ <b>Avg Dispatch Speed:</b> ${avgSpeedSec}s\n` +
     `• 🏆 <b>Largest Drop:</b> ${data.largestDropItems} items\n` +
-    `• 🕒 <b>Latest Drop:</b> ${latestDropLine}\n\n` +
-    `💬 <b>Engagement</b>\n` +
+    `• 🕒 <b>Latest Drop:</b> ${latestDropLine}` +
+    mirrorSection +
+    `\n\n💬 <b>Engagement</b>\n` +
     `• ✨ <b>Reactions:</b> ${data.reactionCount}\n` +
     `• 🔥 <b>Top Reactions:</b> ${topReactionsLine}\n\n` +
     `🧹 <b>Maintenance</b>\n` +

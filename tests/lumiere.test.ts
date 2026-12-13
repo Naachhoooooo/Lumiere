@@ -4,7 +4,10 @@ import { timingSafeEqual as nodeTimingSafeEqual, webcrypto } from 'node:crypto';
 import worker from '../src/index';
 import { buildAlbumAwareChunks } from '../src/do/chunker';
 import {
+  CONFIG,
   VERSION,
+  computeAdaptiveWaveUserCap,
+  computeWaveDelayMs,
   escapeHtml,
   formatDisplayName,
   formatSubscriberStatus,
@@ -12,10 +15,21 @@ import {
   getPreviousMonthWindowIST,
   timingSafeStringEqual,
 } from '../src/config';
-import { buildD1BackupSql, toSqlLiteral } from '../src/handlers/monthlyReport';
+import { Repository, type SharingDestinationRecord } from '../src/db/repository';
+import {
+  buildD1BackupSql,
+  buildMonthlyReportMessage,
+  toSqlLiteral,
+} from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
 import {
+  buildBroadcastCompletionText,
+  buildCapacityProgressLine,
+  buildInsightsText,
+  buildMirrorSettingsText,
   buildProgressBar,
+  buildSubscriberRequestCardText,
+  buildUserbaseText,
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
   getConfigPickerKeyboard,
@@ -323,35 +337,65 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
     assert.equal(buildProgressBar(15, 10), '██████████ 100%');
   });
 
-  it('builds emoji-free admin panel buttons with Userbase and Configurations', () => {
+  it('builds emoji-free admin panel buttons with Userbase and Mirror Settings', () => {
     const kb = getAdminControlPanelKeyboard();
     assert.deepEqual(
       kb.inline_keyboard.map((row) => row.map((b) => b.text)),
       [
         ['Status', 'Insights'],
-        ['Userbase', 'Configurations'],
+        ['Userbase', 'Mirror Settings'],
         ['Reload'],
       ]
     );
   });
 
-  it('builds clean inline config card and admin-free group picker', () => {
-    const inlineNoDest = getConfigInlineKeyboard(false);
+  it('builds Mirror Settings inline controls with Pause/Resume and admin-free picker', () => {
+    const inlineNoDest = getConfigInlineKeyboard(null);
     assert.equal(inlineNoDest.inline_keyboard.length, 1);
-    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.text, 'Select Destination');
+    assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.text, 'Select Mirror Destination');
     assert.equal(inlineNoDest.inline_keyboard[0]?.[0]?.callback_data, 'cfg_select');
 
-    const inlineWithDest = getConfigInlineKeyboard(true);
-    assert.equal(inlineWithDest.inline_keyboard.length, 2);
-    assert.equal(inlineWithDest.inline_keyboard[1]?.[0]?.text, 'Remove Destination');
-    assert.equal(inlineWithDest.inline_keyboard[1]?.[0]?.callback_data, 'cfg_clear');
+    const activeDest: SharingDestinationRecord = {
+      chatId: '-100555',
+      chatTitle: 'Archive Channel',
+      chatType: 'channel',
+      chatUsername: '@archive_ch',
+      configuredById: 1001,
+      updatedAt: Date.UTC(2026, 11, 12, 10, 0, 0),
+      isEnabled: true,
+      totalBroadcasts: 12,
+      totalItemsDelivered: 84,
+      totalFailures: 1,
+      lastDeliveryStatus: 'DELIVERED',
+      lastDeliveryItems: 8,
+      lastDeliveryExpected: 8,
+      lastDeliveryAt: Date.UTC(2026, 11, 12, 11, 0, 0),
+      lastError: '',
+    };
+
+    const inlineActive = getConfigInlineKeyboard(activeDest);
+    assert.equal(inlineActive.inline_keyboard.length, 2);
+    assert.equal(inlineActive.inline_keyboard[0]?.[0]?.text, 'Pause Mirror');
+    assert.equal(inlineActive.inline_keyboard[0]?.[0]?.callback_data, 'cfg_toggle');
+    assert.equal(inlineActive.inline_keyboard[1]?.[0]?.text, 'Change Destination');
+    assert.equal(inlineActive.inline_keyboard[1]?.[1]?.text, 'Remove Mirror');
+
+    const inlinePaused = getConfigInlineKeyboard({ ...activeDest, isEnabled: false });
+    assert.equal(inlinePaused.inline_keyboard[0]?.[0]?.text, 'Resume Mirror');
+
+    const settingsHtml = buildMirrorSettingsText(activeDest);
+    assert.ok(settingsHtml.includes('Mirror Settings'));
+    assert.ok(settingsHtml.includes('Archive Channel'));
+    assert.ok(settingsHtml.includes('Healthy'));
+    assert.ok(settingsHtml.includes('8/8 items'));
+    assert.ok(settingsHtml.includes('84'));
 
     const kb = getConfigPickerKeyboard();
     const row1 = kb.keyboard[0]!;
-    assert.equal(row1[0]?.text, 'Select Group');
+    assert.equal(row1[0]?.text, 'Select Mirror Group');
     assert.equal(row1[0]?.request_chat?.chat_is_channel, false);
     assert.equal(row1[0]?.request_chat?.bot_administrator_rights, undefined);
-    assert.equal(row1[1]?.text, 'Select Channel');
+    assert.equal(row1[1]?.text, 'Select Mirror Channel');
     assert.equal(row1[1]?.request_chat?.chat_is_channel, true);
     assert.equal(kb.keyboard[1]?.[0]?.text, 'Cancel');
   });
@@ -390,5 +434,253 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
       },
     });
     assert.equal(sharingSaved, false);
+  });
+});
+
+describe('1,000-member optimization, hard cap, and mirror delivery reporting', () => {
+  it('scales wave user cap smoothly for small and large multi-item drops', () => {
+    // 1-item drop with 35 subrequest budget -> full 35 users/wave
+    assert.equal(computeAdaptiveWaveUserCap(1, 35, 1), 35);
+    // 10-item drop -> capped at TARGET_ITEMS_PER_WAVE / 10 = 12 users/wave (120 items)
+    assert.equal(computeAdaptiveWaveUserCap(10, 35, 1), 12);
+    // Heavy 60-item drop -> floor of 2 users/wave
+    assert.equal(computeAdaptiveWaveUserCap(60, 35, 1), 2);
+    // Respects retry_after backoff on 429
+    assert.equal(computeWaveDelayMs(40, 12), 13_000);
+    // Paces smoothly within [MIN_WAVE_DELAY_MS, MAX_WAVE_DELAY_MS]
+    assert.equal(computeWaveDelayMs(10, null), CONFIG.MIN_WAVE_DELAY_MS);
+    assert.equal(computeWaveDelayMs(100, null), 5_000);
+    assert.equal(computeWaveDelayMs(1_000, null), CONFIG.MAX_WAVE_DELAY_MS);
+  });
+
+  it('renders 1,000-member capacity progress bars with warning and FULL badges', () => {
+    const mid = buildCapacityProgressLine(500);
+    assert.ok(mid.includes('█████░░░░░ 50%'));
+    assert.ok(mid.includes('500 / 1,000'));
+    assert.ok(mid.includes('500 open'));
+
+    const warn = buildCapacityProgressLine(920);
+    assert.ok(warn.includes('920 / 1,000'));
+    assert.ok(warn.includes('⚠️ 80 left'));
+
+    const full = buildCapacityProgressLine(1_000);
+    assert.ok(full.includes('██████████ 100%'));
+    assert.ok(full.includes('FULL'));
+
+    const reqCard = buildSubscriberRequestCardText(42, 'Asha', '@asha', Date.UTC(2026, 11, 12), 850);
+    assert.ok(reqCard.includes('850 / 1,000'));
+
+    const userbaseCard = buildUserbaseText({
+      total: 900,
+      approved: 800,
+      pending: 10,
+      rejected: 40,
+      blocked: 50,
+      pendingPreview: [],
+    });
+    assert.ok(userbaseCard.includes('Network Capacity'));
+    assert.ok(userbaseCard.includes('800 / 1,000'));
+  });
+
+  it('formats broadcast completion reports with isolated mirror delivery outcomes', () => {
+    const delivered = buildBroadcastCompletionText({
+      totalItems: 10,
+      totalSubscribers: 950,
+      reachedSubscribers: 942,
+      sentCount: 9420,
+      failedCount: 80,
+      blockedCount: 5,
+      elapsedMs: 42_500,
+      mirror: {
+        chatId: '-100777',
+        chatTitle: 'Public Mirror',
+        status: 'DELIVERED',
+        deliveredCount: 10,
+        failedCount: 0,
+        error: '',
+      },
+    });
+    assert.ok(delivered.includes('942 / 950'));
+    assert.ok(delivered.includes('Mirror Delivery'));
+    assert.ok(delivered.includes('Public Mirror'));
+    assert.ok(delivered.includes('Delivered (<code>10 / 10</code> items)'));
+
+    const failed = buildBroadcastCompletionText({
+      totalItems: 6,
+      totalSubscribers: 100,
+      reachedSubscribers: 100,
+      sentCount: 600,
+      failedCount: 0,
+      blockedCount: 0,
+      elapsedMs: 4_000,
+      mirror: {
+        chatId: '-100777',
+        chatTitle: 'Public Mirror',
+        status: 'FAILED',
+        deliveredCount: 0,
+        failedCount: 6,
+        error: 'Forbidden: bot is not a member of the channel chat',
+      },
+    });
+    assert.ok(failed.includes('Failed (<code>0 / 6</code> items)'));
+    assert.ok(failed.includes('bot is not a member'));
+
+    const paused = buildBroadcastCompletionText({
+      totalItems: 3,
+      totalSubscribers: 100,
+      reachedSubscribers: 100,
+      sentCount: 300,
+      failedCount: 0,
+      blockedCount: 0,
+      elapsedMs: 2_000,
+      mirror: {
+        chatId: '-100777',
+        chatTitle: 'Public Mirror',
+        status: 'PAUSED',
+        deliveredCount: 0,
+        failedCount: 0,
+        error: '',
+      },
+    });
+    assert.ok(paused.includes('Skipped (Mirror Paused)'));
+  });
+
+  it('includes capacity bar and mirror delivery metrics in /insights, monthly report, and backup SQL', () => {
+    const mirror: SharingDestinationRecord = {
+      chatId: '-100888',
+      chatTitle: 'Vault Mirror',
+      chatType: 'supergroup',
+      chatUsername: '',
+      configuredById: 1001,
+      updatedAt: Date.UTC(2026, 11, 10),
+      isEnabled: true,
+      totalBroadcasts: 20,
+      totalItemsDelivered: 140,
+      totalFailures: 1,
+      lastDeliveryStatus: 'DELIVERED',
+      lastDeliveryItems: 5,
+      lastDeliveryExpected: 5,
+      lastDeliveryAt: Date.UTC(2026, 11, 12),
+      lastError: '',
+    };
+
+    const insights = buildInsightsText({
+      statusCounts: { APPROVED: 910, PENDING: 4, BLOCKED: 12 },
+      approvedCount: 910,
+      premiumCount: 120,
+      reachable30d: 890,
+      engaged7d: 310,
+      engaged30d: 620,
+      totalDeliveries: 50_000,
+      totalInteractions: 3_200,
+      reactions7d: 90,
+      reactions30d: 340,
+      churns7d: 2,
+      rejoins7d: 1,
+      mirror,
+      lastBroadcast: {
+        completedAt: Date.UTC(2026, 11, 12),
+        deliveredCount: 4_550,
+        failedCount: 5,
+        reachedSubscribers: 909,
+        mirrorStatus: 'DELIVERED',
+        mirrorDeliveredCount: 5,
+        mirrorFailedCount: 0,
+        mirrorChatTitle: 'Vault Mirror',
+      },
+    });
+    assert.ok(insights.includes('910 / 1,000'));
+    assert.ok(insights.includes('Mirror Destination'));
+    assert.ok(insights.includes('Vault Mirror'));
+    assert.ok(insights.includes('140'));
+
+    const monthly = buildMonthlyReportMessage(
+      'Nov 2026',
+      {
+        approvedActive: 950,
+        pendingReview: 3,
+        premiumCount: 100,
+        newApprovals: 40,
+        blockedCount: 5,
+        removedCount: 2,
+        rejoinedCount: 1,
+        batchesShipped: 15,
+        postsQueued: 120,
+        totalDeliveries: 110_000,
+        avgElapsedMs: 38_000,
+        largestDropItems: 22,
+        latestDrop: { completedAt: Date.UTC(2026, 10, 30), itemCount: 8 },
+        reactionCount: 200,
+        topReactions: [{ emoji: '🔥', count: 80 }],
+        mirrorBatchesDelivered: 13,
+        mirrorBatchesPartial: 1,
+        mirrorBatchesFailed: 1,
+        mirrorBatchesPaused: 0,
+        mirrorItemsDelivered: 112,
+        mirrorDestination: mirror,
+      },
+      250,
+      'lumiere-backup-2026-11.sql'
+    );
+    assert.ok(monthly.includes('950 / 1,000'));
+    assert.ok(monthly.includes('Mirror Delivery'));
+    assert.ok(monthly.includes('13 delivered'));
+    assert.ok(monthly.includes('112'));
+
+    const sql = buildD1BackupSql(
+      {
+        subscribers: [],
+        sourceConfig: [],
+        sharingDestination: [{ id: 1, chat_id: '-100888', chat_title: 'Vault Mirror', is_enabled: 0 }],
+        reviewCards: [],
+        broadcastLog: [{ id: 1, source_id: '-1001', reached_subscribers: 500, mirror_status: 'DELIVERED', completed_at: 1000 }],
+      },
+      'Nov 2026',
+      Date.UTC(2026, 11, 1)
+    );
+    assert.ok(sql.includes('is_enabled INTEGER NOT NULL DEFAULT 1'));
+    assert.ok(sql.includes('mirror_status TEXT NOT NULL DEFAULT'));
+    assert.ok(sql.includes('reached_subscribers INTEGER NOT NULL DEFAULT 0'));
+  });
+
+  it('enforces atomic 1,000-member hard cap on approval and blocked rejoin', async () => {
+    const capFullEnv = {
+      DB: {
+        prepare() {
+          return {
+            bind() {
+              return this;
+            },
+          };
+        },
+        async batch(stmts: unknown[]) {
+          if (stmts.length === 3) {
+            // processPendingModerationAtomic: 0 rows updated, 1000 approved, user still PENDING
+            return [
+              { meta: { changes: 0 }, results: [] },
+              { results: [{ cnt: 1_000 }] },
+              { results: [{ status: 'PENDING' }] },
+            ];
+          }
+          // restoreBlockedUserAtomic: 0 rows updated, user still BLOCKED with approved_at
+          return [
+            { meta: { changes: 0 }, results: [] },
+            { results: [{ status: 'BLOCKED', approved_at: 123456 }] },
+          ];
+        },
+      },
+    } as unknown as Env;
+
+    const modRes = await Repository.processPendingModerationAtomic(
+      capFullEnv,
+      777,
+      true,
+      { id: 1001, name: 'Admin', username: '@admin' },
+      Date.now()
+    );
+    assert.deepEqual(modRes, { outcome: 'CAPACITY_REACHED', approvedCount: 1_000 });
+
+    const rejoinRes = await Repository.restoreBlockedUserAtomic(capFullEnv, 888);
+    assert.equal(rejoinRes, 'CAPACITY_REACHED');
   });
 });

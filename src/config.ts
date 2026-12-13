@@ -2,11 +2,16 @@
 // LUMIERE V12.1 — CONFIGURATION & FORMATTING UTILITIES
 // ============================================================================
 
-export const VERSION = '12.1.0';
+export const VERSION = '12.2.0';
 
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000; // UTC+05:30 (no DST)
 
 export const CONFIG = {
+  // Hard capacity ceiling tuned for Cloudflare Workers Free Tier
+  MAX_APPROVED_SUBSCRIBERS: 1_000,          // Hard cap on active (APPROVED) members
+  CAPACITY_WARN_RATIO: 0.9,                 // 90% warning threshold (900 / 1,000)
+  CAPACITY_ALERT_MILESTONES: [900, 950, 1_000] as readonly number[],
+
   // Smart collection drift window
   BASE_WINDOW_MS: 5 * 60 * 1000,            // 5 min initial collection window
   DRIFT_STEP_MS: 5 * 60 * 1000,             // +5 min per extension
@@ -16,17 +21,20 @@ export const CONFIG = {
 
   // Telegram & Cloudflare Free Tier dispatch tuning
   MAX_MESSAGES_PER_COPY_CALL: 100,          // Telegram copyMessages ceiling
-  MAX_COPY_SUBREQUESTS_PER_WAVE: 40,        // Leaves 10 of 50 subrequests for D1 + admin notices
+  MAX_SUBREQUESTS_PER_ALARM: 46,            // Hard safety ceiling beneath 50 Free Tier cap
+  MAX_COPY_SUBREQUESTS_PER_WAVE: 35,        // Fast & safe wave cap for up to 1,000 members
+  TARGET_ITEMS_PER_WAVE: 120,               // Smooths multi-item drops beneath Telegram flood wall
   USER_CONCURRENCY: 5,                      // Safe under Cloudflare's 6-socket simultaneous cap
   API_TIMEOUT_MS: 12_000,                   // Fast timeout prevents stalled wave hangs
-  MAX_RETRY_ATTEMPTS: 3,                    // Transient network/5xx retry cap per user
+  MAX_RETRY_ATTEMPTS: 3,                    // Transient network/5xx retry cap per target
 
   // Adaptive wave pacing (stays smoothly beneath Telegram's ~30 msg/s flood wall)
-  TARGET_MSGS_PER_SECOND: 22,
+  TARGET_MSGS_PER_SECOND: 20,
   MIN_WAVE_DELAY_MS: 1_200,
-  MAX_WAVE_DELAY_MS: 8_000,
+  MAX_WAVE_DELAY_MS: 15_000,
 
   // D1 Write Hygiene & Retention
+  MAX_D1_BATCH_STATEMENTS: 50,              // Keeps D1 batch commits lean and reliable
   ACTIVITY_DEBOUNCE_MS: 5 * 60 * 1000,      // Max 1 last_active_at write per user per 5 min
   REQUEST_COOLDOWN_MS: 5 * 60 * 1000,       // Cooldown between access requests from same user
   TELEMETRY_RETENTION_DAYS: 90,             // Pruned monthly by cron
@@ -34,6 +42,39 @@ export const CONFIG = {
   MAX_BACKUP_ROWS_PER_TABLE: 25_000,        // Memory safety bound for monthly .sql dump
   MAX_RETAINED_DO_JOBS: 20,                 // Keep DO SQLite lean
 } as const;
+
+/**
+ * Computes the optimal maximum number of full-batch subscribers to include in a
+ * single wave so small drops (1-3 items) finish 1,000 members rapidly while
+ * heavy multi-item drops avoid Telegram 429 flood spikes.
+ */
+export function computeAdaptiveWaveUserCap(
+  totalItems: number,
+  remainingSubrequestBudget: number,
+  chunksPerUser: number
+): number {
+  if (remainingSubrequestBudget <= 0 || chunksPerUser <= 0) return 0;
+  const subrequestCap = Math.floor(remainingSubrequestBudget / chunksPerUser);
+  if (subrequestCap <= 0) return 0;
+
+  const safeItems = Math.max(1, totalItems);
+  const floodSafeCap = Math.max(2, Math.floor(CONFIG.TARGET_ITEMS_PER_WAVE / safeItems));
+  return Math.max(1, Math.min(subrequestCap, floodSafeCap));
+}
+
+/**
+ * Computes the inter-wave alarm delay based on actual copied messages or rate-limit retry_after.
+ */
+export function computeWaveDelayMs(
+  totalMessagesSentInWave: number,
+  rateLimitRetryAfterSec: number | null
+): number {
+  if (rateLimitRetryAfterSec !== null) {
+    return Math.max(2_000, (rateLimitRetryAfterSec + 1) * 1_000);
+  }
+  const pacedMs = Math.ceil(Math.max(1, totalMessagesSentInWave) / CONFIG.TARGET_MSGS_PER_SECOND) * 1_000;
+  return Math.min(CONFIG.MAX_WAVE_DELAY_MS, Math.max(CONFIG.MIN_WAVE_DELAY_MS, pacedMs));
+}
 
 export function logEvent(
   level: 'info' | 'warn' | 'error',

@@ -36,14 +36,19 @@ export async function buildReloadSnapshotText(env: Env): Promise<string> {
   const sourceInfo = await Repository.ensureSourceSynced(env, null, true);
   const modLines: string[] = [];
 
-  for (const adminId of ADMIN_IDS) {
-    const chat = await TelegramAPI.getChat(env, adminId);
-    if (chat) {
-      const name = formatDisplayName(chat.first_name, chat.last_name, 'Unknown');
-      const username = formatTelegramHandle(chat.username) || 'N/A';
-      modLines.push(`• ${escapeHtml(name)} — <code>${adminId}</code> (${escapeHtml(username)})`);
-    } else {
-      modLines.push(`• <code>${adminId}</code> — <i>Unreachable</i>`);
+  for (let i = 0; i < ADMIN_IDS.length; i += CONFIG.USER_CONCURRENCY) {
+    const batch = ADMIN_IDS.slice(i, i + CONFIG.USER_CONCURRENCY);
+    const chats = await Promise.all(batch.map((adminId) => TelegramAPI.getChat(env, adminId)));
+    for (let j = 0; j < batch.length; j++) {
+      const adminId = batch[j]!;
+      const chat = chats[j];
+      if (chat) {
+        const name = formatDisplayName(chat.first_name, chat.last_name, 'Unknown');
+        const username = formatTelegramHandle(chat.username) || 'N/A';
+        modLines.push(`• ${escapeHtml(name)} — <code>${adminId}</code> (${escapeHtml(username)})`);
+      } else {
+        modLines.push(`• <code>${adminId}</code> — <i>Unreachable</i>`);
+      }
     }
   }
 
@@ -100,12 +105,17 @@ export async function handleAdminMessage(
     return;
   }
 
-  if (cmd === '/config') {
+  if (cmd === '/mirror' || cmd === '/config') {
     const subArg = (parts[1] || '').trim();
     const lowerArg = subArg.toLowerCase();
 
     if (!subArg) {
       await executeConfigCommand(env, chatId);
+      return;
+    }
+
+    if (lowerArg === 'pause' || lowerArg === 'resume') {
+      await toggleMirrorEnabledCommand(env, chatId, lowerArg === 'resume');
       return;
     }
 
@@ -122,8 +132,13 @@ export async function handleAdminMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `<b>Usage:</b> <code>/config</code>, <code>/config &lt;chat_id&gt;</code>, or <code>/config clear</code>\n\n` +
-        `• Example: <code>/config -1001234567890</code>`
+      `<b>Mirror Settings Usage</b>\n\n` +
+        `• <code>/mirror</code> — View Mirror Settings &amp; delivery details\n` +
+        `• <code>/mirror &lt;chat_id&gt;</code> — Link a mirror group or channel\n` +
+        `• <code>/mirror pause</code> — Pause mirroring without removing\n` +
+        `• <code>/mirror resume</code> — Resume mirroring\n` +
+        `• <code>/mirror clear</code> — Remove mirror destination\n\n` +
+        `<i><code>/config</code> works identically as an alias.</i>`
     );
     return;
   }
@@ -132,7 +147,7 @@ export async function handleAdminMessage(
     await TelegramAPI.sendMessage(
       env,
       chatId,
-      `<b>Picker Closed</b>`,
+      `<b>Mirror Picker Closed</b>`,
       { remove_keyboard: true }
     );
     return;
@@ -201,7 +216,32 @@ export async function executeConfigCommand(env: Env, adminChatId: number): Promi
     env,
     adminChatId,
     buildConfigPanelText(dest),
-    getConfigInlineKeyboard(Boolean(dest))
+    getConfigInlineKeyboard(dest)
+  );
+}
+
+async function toggleMirrorEnabledCommand(
+  env: Env,
+  adminChatId: number,
+  enabled: boolean
+): Promise<void> {
+  const existing = await Repository.getSharingDestination(env);
+  if (!existing) {
+    await TelegramAPI.sendMessage(
+      env,
+      adminChatId,
+      `<b>No Mirror Destination Configured</b>\n\nLink a mirror group or channel first with <code>/mirror &lt;chat_id&gt;</code>.`,
+      getConfigInlineKeyboard(null)
+    );
+    return;
+  }
+
+  const updated = await Repository.setMirrorEnabled(env, enabled);
+  await TelegramAPI.sendMessage(
+    env,
+    adminChatId,
+    buildConfigPanelText(updated),
+    getConfigInlineKeyboard(updated)
   );
 }
 
@@ -211,8 +251,8 @@ async function clearSharingDestinationAndReply(env: Env, adminChatId: number): P
     env,
     adminChatId,
     removed
-      ? `<b>Sharing Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
-      : `<b>No Destination Configured</b>\n\nNo sharing group or channel was linked.`,
+      ? `<b>Mirror Destination Removed</b>\n\nBroadcasts will now deliver only to approved subscribers.`
+      : `<b>No Mirror Destination Configured</b>\n\nNo mirror group or channel was linked.`,
     { remove_keyboard: true }
   );
 }
@@ -242,7 +282,7 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `<b>Invalid Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the sharing destination.`,
+      `<b>Invalid Mirror Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the mirror destination.`,
       cleanupMarkup
     );
     return;
@@ -259,7 +299,7 @@ async function linkSharingDestinationById(
     return;
   }
 
-  const chatTitle = chatInfo.title || fallbackTitle || 'Sharing Destination';
+  const chatTitle = chatInfo.title || fallbackTitle || 'Mirror Destination';
   const chatType = chatInfo.type || 'unknown';
   const chatUsername = formatTelegramHandle(chatInfo.username || fallbackUsername);
 
@@ -275,12 +315,13 @@ async function linkSharingDestinationById(
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
-      `<b>Sharing Configuration Updated</b>\n\n` +
-        `• <b>Destination Name:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
+      `<b>Mirror Settings Updated</b>\n\n` +
+        `• <b>Destination:</b> <code>${escapeHtml(chatTitle)}</code>\n` +
         `• <b>Type:</b> <code>${formatDestinationType(chatType)}</code>\n` +
         `• <b>Chat ID:</b> <code>${escapeHtml(targetId)}</code>\n` +
         (chatUsername ? `• <b>Username:</b> <code>${escapeHtml(chatUsername)}</code>\n` : '') +
-        `\nAll future broadcasts will automatically mirror to this destination.`,
+        `• <b>Mirror State:</b> <code>Active</code>\n\n` +
+        `All future broadcasts will automatically mirror to this destination. Send <code>/mirror</code> anytime to pause or view delivery details.`,
       { remove_keyboard: true }
     );
     return;
@@ -291,7 +332,7 @@ async function linkSharingDestinationById(
     env,
     adminChatId,
     buildConfigPanelText(saved),
-    getConfigInlineKeyboard(true)
+    getConfigInlineKeyboard(saved)
   );
 }
 

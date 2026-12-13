@@ -1,14 +1,21 @@
 // ============================================================================
-// LUMIERE V12.1 — BROADCAST COORDINATOR (SQLite Durable Object + Alarm Engine)
+// LUMIERE V12.2 — BROADCAST COORDINATOR (SQLite Durable Object + Alarm Engine)
 // ============================================================================
 
 import { DurableObject } from 'cloudflare:workers';
-import { CONFIG, escapeHtml, logEvent } from '../config';
-import type { Env } from '../env';
-import { Repository } from '../db/repository';
+import {
+  CONFIG,
+  computeAdaptiveWaveUserCap,
+  computeWaveDelayMs,
+  escapeHtml,
+  logEvent,
+} from '../config';
+import { getCreds, type Env } from '../env';
+import { Repository, type MirrorDeliveryStatus } from '../db/repository';
 import { TelegramAPI } from '../telegram/client';
 import {
   broadcastToAdmins,
+  buildBroadcastCompletionText,
   sendInitialQueuePanels,
   syncQueuePanelsAcrossAdmins,
   type ActiveJobSnapshot,
@@ -37,9 +44,18 @@ type BroadcastJobRow = {
   total_items: number;
   total_subscribers: number;
   cursor_subscriber_id: number;
+  reached_subscribers: number;
   sent_count: number;
   failed_count: number;
   blocked_count: number;
+  mirror_chat_id: string;
+  mirror_chat_title: string;
+  mirror_status: string;
+  mirror_next_chunk_idx: number;
+  mirror_attempts: number;
+  mirror_sent_count: number;
+  mirror_failed_count: number;
+  mirror_error: string;
   status: string;
   panel_messages_json: string;
   started_at: number;
@@ -61,6 +77,22 @@ interface WaveTask {
   attempts: number;
 }
 
+interface MirrorWaveTask {
+  chatId: number;
+  nextChunkIdx: number;
+  endChunkIdx: number;
+  attempts: number;
+}
+
+interface MirrorWaveUpdate {
+  sentDelta: number;
+  failedDelta: number;
+  nextChunkIdx: number;
+  attempts: number;
+  status: MirrorDeliveryStatus | 'PENDING';
+  error: string;
+}
+
 interface RetryCheckpoint {
   userId: number;
   nextChunkIdx: number;
@@ -70,11 +102,14 @@ interface RetryCheckpoint {
 interface WaveExecutionResult {
   waveSent: number;
   waveFailed: number;
+  waveReachedSubscribers: number;
+  subrequestsMade: number;
   rateLimitRetryAfterSec: number | null;
   fatalSourceError: string | null;
   deliveryUpdates: Array<{ userId: number; count: number }>;
   blockedUserIds: number[];
   requeueList: RetryCheckpoint[];
+  mirrorUpdate: MirrorWaveUpdate | null;
 }
 
 export interface FullStatusResult {
@@ -121,6 +156,13 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     return Number(row.cnt || 0);
   }
 
+  private countPendingD1Commits(): number {
+    const row = this.sql
+      .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM pending_d1_commits')
+      .one();
+    return Number(row.cnt || 0);
+  }
+
   private buildQueueSnapshot(meta: QueueMetaRow, itemCount?: number): QueueStatusSnapshot {
     return {
       sourceId: meta.source_id,
@@ -143,13 +185,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       )
       .toArray()[0];
 
-    const hasPendingCommits =
-      Number(
-        this.sql
-          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM pending_d1_commits')
-          .one().cnt || 0
-      ) > 0;
-
+    const hasPendingCommits = this.countPendingD1Commits() > 0;
     const meta = this.readQueueMeta();
     const queueActive = Boolean(meta.active) && meta.expires_at > 0;
 
@@ -170,21 +206,30 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Flushes buffered D1 wave outcomes stored in DO SQLite.
-   * Ensures a transient D1 failure never causes duplicate Telegram deliveries on alarm retry.
+   * Flushes buffered D1 wave outcomes stored in DO SQLite, returning actual
+   * D1 subrequests consumed so alarm() stays strictly under the 50-subrequest limit.
    */
-  private async flushPendingD1Commits(maxCommits = 20): Promise<number> {
+  private async flushPendingD1Commits(maxSubrequests = 15): Promise<number> {
+    if (maxSubrequests <= 0) return 0;
+
     const rows = this.sql
       .exec<PendingD1CommitRow>(
         'SELECT id, deliveries_json, blocked_ids_json, last_broadcast_msg_id FROM pending_d1_commits ORDER BY id ASC LIMIT ?',
-        maxCommits
+        maxSubrequests
       )
       .toArray();
 
-    let executed = 0;
+    let subrequestsUsed = 0;
     for (const row of rows) {
       const deliveries = JSON.parse(row.deliveries_json) as Array<{ userId: number; count: number }>;
       const blockedIds = JSON.parse(row.blocked_ids_json) as number[];
+      const stmtCount = deliveries.length + blockedIds.length * 2;
+      const neededSubrequests = Math.max(1, Math.ceil(stmtCount / CONFIG.MAX_D1_BATCH_STATEMENTS));
+
+      if (subrequestsUsed > 0 && subrequestsUsed + neededSubrequests > maxSubrequests) {
+        break;
+      }
+
       await Repository.commitWaveOutcomes(
         this.env,
         deliveries,
@@ -192,9 +237,9 @@ export class BroadcastCoordinator extends DurableObject<Env> {
         Number(row.last_broadcast_msg_id)
       );
       this.sql.exec('DELETE FROM pending_d1_commits WHERE id = ?', row.id);
-      executed += 1;
+      subrequestsUsed += neededSubrequests;
     }
-    return executed;
+    return subrequestsUsed;
   }
 
   private resetQueueMetaSync(): void {
@@ -274,90 +319,95 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   ): Promise<{ duplicate: boolean; firstMessage: boolean; itemCount: number }> {
     const now = Date.now();
 
-    const { duplicate, firstMessage, itemCount, frozenPrevPanels } = this.ctx.storage.transactionSync(() => {
-      const meta = this.readQueueMeta();
-      let prevPanels: PanelMessageRef[] = [];
+    const { duplicate, firstMessage, itemCount, openedAt, frozenPrevPanels } =
+      this.ctx.storage.transactionSync(() => {
+        const meta = this.readQueueMeta();
+        let prevPanels: PanelMessageRef[] = [];
 
-      if (meta.source_id && meta.source_id !== sourceId) {
-        if (meta.active) {
-          prevPanels = parsePanelMessages(meta.panel_messages_json);
-          this.freezeQueueIntoJobInternal();
-        } else {
-          this.sql.exec('DELETE FROM pending_items WHERE source_id != ?', sourceId);
-          this.resetQueueMetaSync();
+        if (meta.source_id && meta.source_id !== sourceId) {
+          if (meta.active) {
+            prevPanels = parsePanelMessages(meta.panel_messages_json);
+            this.freezeQueueIntoJobInternal();
+          } else {
+            this.sql.exec('DELETE FROM pending_items WHERE source_id != ?', sourceId);
+            this.resetQueueMetaSync();
+          }
         }
-      }
 
-      const insertCursor = this.sql.exec(
-        'INSERT OR IGNORE INTO pending_items (source_id, message_id, media_group_id, enqueued_at) VALUES (?, ?, ?, ?)',
-        sourceId,
-        messageId,
-        mediaGroupId,
-        now
-      );
+        const insertCursor = this.sql.exec(
+          'INSERT OR IGNORE INTO pending_items (source_id, message_id, media_group_id, enqueued_at) VALUES (?, ?, ?, ?)',
+          sourceId,
+          messageId,
+          mediaGroupId,
+          now
+        );
 
-      if (insertCursor.rowsWritten === 0) {
+        if (insertCursor.rowsWritten === 0) {
+          return {
+            duplicate: true,
+            firstMessage: false,
+            itemCount: this.countPending(sourceId),
+            openedAt: Number(meta.opened_at),
+            frozenPrevPanels: prevPanels,
+          };
+        }
+
+        const freshMeta = this.readQueueMeta();
+        const count = this.countPending(sourceId);
+        let isFirst = false;
+        let currentOpenedAt = Number(freshMeta.opened_at);
+
+        if (!freshMeta.active) {
+          isFirst = true;
+          currentOpenedAt = now;
+          this.sql.exec(
+            `UPDATE queue_meta SET
+               source_id = ?,
+               source_title = ?,
+               active = 1,
+               opened_at = ?,
+               expires_at = ?,
+               drift_count = 0,
+               max_drifts = ?,
+               panel_messages_json = '[]'
+             WHERE id = 1`,
+            sourceId,
+            sourceTitle || 'Source',
+            now,
+            now + CONFIG.BASE_WINDOW_MS,
+            CONFIG.MAX_DRIFTS
+          );
+        } else {
+          const remainingMs = Number(freshMeta.expires_at) - now;
+          const hardCeiling = Number(freshMeta.opened_at) + CONFIG.MAX_WINDOW_MS;
+          let nextExpires = Number(freshMeta.expires_at);
+          let nextDrifts = Number(freshMeta.drift_count);
+
+          if (
+            remainingMs < CONFIG.AUTO_DRIFT_THRESHOLD_MS &&
+            nextDrifts < Number(freshMeta.max_drifts || CONFIG.MAX_DRIFTS) &&
+            nextExpires < hardCeiling
+          ) {
+            nextDrifts += 1;
+            nextExpires = Math.min(hardCeiling, nextExpires + CONFIG.DRIFT_STEP_MS);
+          }
+
+          this.sql.exec(
+            'UPDATE queue_meta SET source_title = ?, expires_at = ?, drift_count = ? WHERE id = 1',
+            sourceTitle || freshMeta.source_title,
+            nextExpires,
+            nextDrifts
+          );
+        }
+
         return {
-          duplicate: true,
-          firstMessage: false,
-          itemCount: this.countPending(sourceId),
+          duplicate: false,
+          firstMessage: isFirst,
+          itemCount: count,
+          openedAt: currentOpenedAt,
           frozenPrevPanels: prevPanels,
         };
-      }
-
-      const freshMeta = this.readQueueMeta();
-      const count = this.countPending(sourceId);
-      let isFirst = false;
-
-      if (!freshMeta.active) {
-        isFirst = true;
-        this.sql.exec(
-          `UPDATE queue_meta SET
-             source_id = ?,
-             source_title = ?,
-             active = 1,
-             opened_at = ?,
-             expires_at = ?,
-             drift_count = 0,
-             max_drifts = ?,
-             panel_messages_json = '[]'
-           WHERE id = 1`,
-          sourceId,
-          sourceTitle || 'Source',
-          now,
-          now + CONFIG.BASE_WINDOW_MS,
-          CONFIG.MAX_DRIFTS
-        );
-      } else {
-        const remainingMs = Number(freshMeta.expires_at) - now;
-        const hardCeiling = Number(freshMeta.opened_at) + CONFIG.MAX_WINDOW_MS;
-        let nextExpires = Number(freshMeta.expires_at);
-        let nextDrifts = Number(freshMeta.drift_count);
-
-        if (
-          remainingMs < CONFIG.AUTO_DRIFT_THRESHOLD_MS &&
-          nextDrifts < Number(freshMeta.max_drifts || CONFIG.MAX_DRIFTS) &&
-          nextExpires < hardCeiling
-        ) {
-          nextDrifts += 1;
-          nextExpires = Math.min(hardCeiling, nextExpires + CONFIG.DRIFT_STEP_MS);
-        }
-
-        this.sql.exec(
-          'UPDATE queue_meta SET source_title = ?, expires_at = ?, drift_count = ? WHERE id = 1',
-          sourceTitle || freshMeta.source_title,
-          nextExpires,
-          nextDrifts
-        );
-      }
-
-      return {
-        duplicate: false,
-        firstMessage: isFirst,
-        itemCount: count,
-        frozenPrevPanels: prevPanels,
-      };
-    });
+      });
 
     if (frozenPrevPanels.length > 0) {
       await syncQueuePanelsAcrossAdmins(
@@ -377,7 +427,14 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     if (firstMessage) {
       const snapshot = this.buildQueueSnapshot(this.readQueueMeta(), itemCount);
       const panels = await sendInitialQueuePanels(this.env, snapshot);
-      if (panels.length > 0 && this.readQueueMeta().active) {
+      const latestMeta = this.readQueueMeta();
+      // Guard against saving panel refs onto a newer queue if a source switch raced mid-flight
+      if (
+        panels.length > 0 &&
+        latestMeta.active &&
+        latestMeta.source_id === sourceId &&
+        Number(latestMeta.opened_at) === openedAt
+      ) {
         this.sql.exec(
           'UPDATE queue_meta SET panel_messages_json = ? WHERE id = 1',
           JSON.stringify(panels)
@@ -414,6 +471,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
         sourceTitle: runningJob.source_title,
         totalItems: Number(runningJob.total_items),
         totalSubscribers: Number(runningJob.total_subscribers),
+        reachedSubscribers: Number(runningJob.reached_subscribers || 0),
         sentCount: Number(runningJob.sent_count),
         failedCount: Number(runningJob.failed_count),
         blockedCount: Number(runningJob.blocked_count),
@@ -421,6 +479,9 @@ export class BroadcastCoordinator extends DurableObject<Env> {
         status: runningJob.status,
         startedAt: Number(runningJob.started_at),
         queuedJobsCount: queuedCount,
+        mirrorChatTitle: runningJob.mirror_chat_title || undefined,
+        mirrorStatus: (runningJob.mirror_status || 'NONE') as MirrorDeliveryStatus | 'PENDING',
+        mirrorSentCount: Number(runningJob.mirror_sent_count || 0),
       };
     } else if (queuedCount > 0) {
       const nextQueued = this.sql
@@ -434,6 +495,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           sourceTitle: nextQueued.source_title,
           totalItems: Number(nextQueued.total_items),
           totalSubscribers: Number(nextQueued.total_subscribers),
+          reachedSubscribers: 0,
           sentCount: 0,
           failedCount: 0,
           blockedCount: 0,
@@ -509,9 +571,9 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    let subrequestsUsed = await this.flushPendingD1Commits(20);
-    if (subrequestsUsed >= 20) {
-      await this.scheduleNextAlarm(500);
+    let subrequestsUsed = await this.flushPendingD1Commits(15);
+    if (subrequestsUsed >= 15) {
+      await this.scheduleNextAlarm(400);
       return;
     }
 
@@ -533,14 +595,15 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       if (!job) return;
     }
 
-    // Reserve headroom for 1 D1 cursor query + 1 D1 batch commit (< 50 Free Tier subrequest cap)
-    const waveBudget = Math.min(CONFIG.MAX_COPY_SUBREQUESTS_PER_WAVE, 45 - subrequestsUsed);
+    // Strictly reserve headroom for 1 D1 cursor fetch + up to 2 D1 flush batches (< 50 Free Tier cap)
+    const remainingHeadroom = CONFIG.MAX_SUBREQUESTS_PER_ALARM - subrequestsUsed - 3;
+    const waveBudget = Math.min(CONFIG.MAX_COPY_SUBREQUESTS_PER_WAVE, remainingHeadroom);
     if (waveBudget < 1) {
-      await this.scheduleNextAlarm(500);
+      await this.scheduleNextAlarm(300);
       return;
     }
 
-    await this.processSingleWave(job, waveBudget);
+    await this.processSingleWave(job, waveBudget, subrequestsUsed);
   }
 
   private async promoteNextQueuedJob(
@@ -563,49 +626,69 @@ export class BroadcastCoordinator extends DurableObject<Env> {
 
     const parsedDestId =
       destination && destination.chatId !== queued.source_id ? Number(destination.chatId) : 0;
-    const destChatId = Number.isSafeInteger(parsedDestId) && parsedDestId < 0 ? parsedDestId : null;
+    const hasMirrorDest = Number.isSafeInteger(parsedDestId) && parsedDestId < 0;
+    const mirrorActive = hasMirrorDest && Boolean(destination?.isEnabled);
+    const mirrorPaused = hasMirrorDest && !destination?.isEnabled;
 
-    if (approvedCount === 0 && destChatId === null) {
+    if (approvedCount === 0 && !mirrorActive) {
       this.sql.exec("UPDATE broadcast_jobs SET status = 'DONE' WHERE id = ?", queued.id);
-      const abortText = `<b>Broadcast Aborted</b>\n\nThe queue (${queued.total_items} items) was cleared because there are currently 0 approved subscribers and no sharing destination.`;
+      const pausedHint = mirrorPaused
+        ? ` (mirror <code>${escapeHtml(destination?.chatTitle)}</code> is paused)`
+        : '';
+      const abortText = `<b>Broadcast Aborted</b>\n\nThe queue (${queued.total_items} items) was cleared because there are currently 0 approved subscribers and no active mirror destination${pausedHint}.`;
       if (panels.length > 0) {
         await syncQueuePanelsAcrossAdmins(this.env, panels, abortText, null);
+        used += panels.length;
       } else {
-        await broadcastToAdmins(this.env, abortText, null, 10);
+        const sent = await broadcastToAdmins(this.env, abortText, null, 10);
+        used += sent.length;
       }
       await this.scheduleNextAlarm(500);
       return { job: null, subrequestsUsed: used };
     }
 
+    const initialMirrorStatus: MirrorDeliveryStatus | 'PENDING' = mirrorActive
+      ? 'PENDING'
+      : mirrorPaused
+        ? 'PAUSED'
+        : 'NONE';
+
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
-        "UPDATE broadcast_jobs SET status = 'RUNNING', total_subscribers = ?, started_at = ? WHERE id = ?",
+        `UPDATE broadcast_jobs SET
+           status            = 'RUNNING',
+           total_subscribers = ?,
+           mirror_chat_id    = ?,
+           mirror_chat_title = ?,
+           mirror_status     = ?,
+           started_at        = ?
+         WHERE id = ?`,
         approvedCount,
+        hasMirrorDest ? String(parsedDestId) : '',
+        hasMirrorDest && destination ? destination.chatTitle : '',
+        initialMirrorStatus,
         Date.now(),
         queued.id
       );
-      if (destChatId !== null) {
-        this.sql.exec(
-          'INSERT OR IGNORE INTO retry_queue (job_id, user_id, next_chunk_idx, attempts) VALUES (?, ?, 0, 0)',
-          queued.id,
-          destChatId
-        );
-      }
     });
 
     logEvent('info', 'broadcast_job_started', {
       jobId: Number(queued.id),
       totalItems: Number(queued.total_items),
       approvedCount,
-      hasSharingDestination: destChatId !== null,
+      mirrorStatus: initialMirrorStatus,
     });
 
-    const destSuffix =
-      destChatId !== null && destination ? ` + sharing destination (<code>${escapeHtml(destination.chatTitle)}</code>)` : '';
+    const mirrorSuffix =
+      mirrorActive && destination
+        ? ` + mirror (<code>${escapeHtml(destination.chatTitle)}</code>)`
+        : mirrorPaused && destination
+          ? ` (mirror <code>${escapeHtml(destination.chatTitle)}</code> paused)`
+          : '';
     await syncQueuePanelsAcrossAdmins(
       this.env,
       panels,
-      `🚀 <b>Broadcast Dispatched</b>\n\nProcessing <code>${queued.total_items}</code> queued item(s) for delivery to <code>${approvedCount}</code> active subscriber(s)${destSuffix}...`,
+      `🚀 <b>Broadcast Dispatched</b>\n\nProcessing <code>${queued.total_items}</code> queued item(s) for delivery to <code>${approvedCount}</code> active subscriber(s)${mirrorSuffix}...`,
       null
     );
     used += panels.length;
@@ -616,28 +699,33 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     return { job: running, subrequestsUsed: used };
   }
 
-  private async processSingleWave(job: BroadcastJobRow, waveBudget: number): Promise<void> {
+  private async processSingleWave(
+    job: BroadcastJobRow,
+    waveBudget: number,
+    subrequestsUsedBeforeWave: number
+  ): Promise<void> {
     const chunks = JSON.parse(job.chunks_json) as number[][];
     if (chunks.length === 0) {
-      await this.completeJob(job);
+      await this.completeJobOrDefer(job, subrequestsUsedBeforeWave);
       return;
     }
 
-    const { waveTasks, retryIdsPulled, highestNewCursorId } = await this.planWaveTasks(
-      job,
-      chunks,
-      waveBudget
-    );
+    const { mirrorTask, waveTasks, retryIdsPulled, highestNewCursorId, d1QueriesMade } =
+      await this.planWaveTasks(job, chunks, waveBudget);
 
-    if (waveTasks.length === 0) {
+    let totalSubrequestsUsed = subrequestsUsedBeforeWave + d1QueriesMade;
+
+    if (!mirrorTask && waveTasks.length === 0) {
       for (const uid of retryIdsPulled) {
         this.sql.exec('DELETE FROM retry_queue WHERE job_id = ? AND user_id = ?', job.id, uid);
       }
-      await this.completeJob(job);
+      await this.completeJobOrDefer(job, totalSubrequestsUsed);
       return;
     }
 
-    const exec = await this.executeWavePool(job, chunks, waveTasks);
+    const exec = await this.executeWavePool(job, chunks, mirrorTask, waveTasks);
+    totalSubrequestsUsed += exec.subrequestsMade;
+
     const lastChunk = chunks[chunks.length - 1]!;
     const lastBroadcastMsgId = lastChunk[lastChunk.length - 1] || 0;
 
@@ -660,25 +748,25 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       exec
     );
 
-    await this.flushPendingD1Commits(5);
+    const flushBudget = Math.max(0, Math.min(2, CONFIG.MAX_SUBREQUESTS_PER_ALARM - totalSubrequestsUsed));
+    if (flushBudget > 0) {
+      await this.flushPendingD1Commits(flushBudget);
+    }
 
     if (latestStatus !== 'RUNNING') {
       await this.scheduleNextAlarm(500);
       return;
     }
 
-    let nextDelayMs: number;
+    const totalMsgsSent = exec.waveSent + (exec.mirrorUpdate?.sentDelta || 0);
     if (exec.rateLimitRetryAfterSec !== null) {
       logEvent('warn', 'broadcast_rate_limited', {
         jobId: Number(job.id),
         retryAfterSec: exec.rateLimitRetryAfterSec,
       });
-      nextDelayMs = Math.max(2000, (exec.rateLimitRetryAfterSec + 1) * 1000);
-    } else {
-      const pacedMs = Math.ceil(Math.max(1, exec.waveSent) / CONFIG.TARGET_MSGS_PER_SECOND) * 1000;
-      nextDelayMs = Math.min(CONFIG.MAX_WAVE_DELAY_MS, Math.max(CONFIG.MIN_WAVE_DELAY_MS, pacedMs));
     }
 
+    const nextDelayMs = computeWaveDelayMs(totalMsgsSent, exec.rateLimitRetryAfterSec);
     await this.scheduleNextAlarm(nextDelayMs);
   }
 
@@ -686,14 +774,39 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     job: BroadcastJobRow,
     chunks: number[][],
     waveBudget: number
-  ): Promise<{ waveTasks: WaveTask[]; retryIdsPulled: number[]; highestNewCursorId: number }> {
+  ): Promise<{
+    mirrorTask: MirrorWaveTask | null;
+    waveTasks: WaveTask[];
+    retryIdsPulled: number[];
+    highestNewCursorId: number;
+    d1QueriesMade: number;
+  }> {
     let remainingBudget = waveBudget;
+    let mirrorTask: MirrorWaveTask | null = null;
     const waveTasks: WaveTask[] = [];
     const retryIdsPulled: number[] = [];
+    let d1QueriesMade = 0;
 
+    // 1. Schedule isolated Mirror Destination delivery first (never mixed into subscriber counters)
+    if (job.mirror_status === 'PENDING' && job.mirror_chat_id && remainingBudget > 0) {
+      const mirrorChatId = Number(job.mirror_chat_id);
+      const startIdx = Math.max(0, Number(job.mirror_next_chunk_idx || 0));
+      if (Number.isSafeInteger(mirrorChatId) && mirrorChatId < 0 && startIdx < chunks.length) {
+        const takeChunks = Math.min(chunks.length - startIdx, remainingBudget);
+        remainingBudget -= takeChunks;
+        mirrorTask = {
+          chatId: mirrorChatId,
+          nextChunkIdx: startIdx,
+          endChunkIdx: startIdx + takeChunks,
+          attempts: Number(job.mirror_attempts || 0),
+        };
+      }
+    }
+
+    // 2. Pull pending subscriber retries from DO SQLite
     const retryRows = this.sql
       .exec<{ user_id: number; next_chunk_idx: number; attempts: number }>(
-        'SELECT user_id, next_chunk_idx, attempts FROM retry_queue WHERE job_id = ? ORDER BY user_id ASC LIMIT 40',
+        'SELECT user_id, next_chunk_idx, attempts FROM retry_queue WHERE job_id = ? ORDER BY user_id ASC LIMIT 35',
         job.id
       )
       .toArray();
@@ -715,20 +828,22 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       });
     }
 
+    // 3. Keyset-paginated fetch of next approved subscribers, scaled for flood-safe pacing
     let highestNewCursorId = Number(job.cursor_subscriber_id);
     if (remainingBudget > 0) {
       const canFitFullBatch = chunks.length <= remainingBudget;
-      const maxNewUsers = canFitFullBatch
-        ? Math.floor(remainingBudget / chunks.length)
-        : waveTasks.length === 0
+      const adaptiveMaxNewUsers = canFitFullBatch
+        ? computeAdaptiveWaveUserCap(Number(job.total_items), remainingBudget, chunks.length)
+        : waveTasks.length === 0 && !mirrorTask
           ? 1
           : 0;
 
-      if (maxNewUsers > 0) {
+      if (adaptiveMaxNewUsers > 0) {
+        d1QueriesMade += 1;
         const newSubIds = await Repository.getApprovedUserIdsAfterCursor(
           this.env,
           Number(job.cursor_subscriber_id),
-          maxNewUsers
+          adaptiveMaxNewUsers
         );
         for (const uid of newSubIds) {
           if (uid > highestNewCursorId) highestNewCursorId = uid;
@@ -745,26 +860,123 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       }
     }
 
-    return { waveTasks, retryIdsPulled, highestNewCursorId };
+    return { mirrorTask, waveTasks, retryIdsPulled, highestNewCursorId, d1QueriesMade };
+  }
+
+  private async executeMirrorTask(
+    job: BroadcastJobRow,
+    chunks: number[][],
+    mirrorTask: MirrorWaveTask,
+    result: WaveExecutionResult
+  ): Promise<void> {
+    let sentDelta = 0;
+    let failedDelta = 0;
+    let nextChunkIdx = mirrorTask.nextChunkIdx;
+    let attempts = mirrorTask.attempts;
+    let status: MirrorDeliveryStatus | 'PENDING' = 'PENDING';
+    let error = job.mirror_error || '';
+    let stoppedEarly = false;
+
+    for (let c = mirrorTask.nextChunkIdx; c < mirrorTask.endChunkIdx; c++) {
+      if (result.rateLimitRetryAfterSec !== null || result.fatalSourceError !== null) {
+        nextChunkIdx = c;
+        stoppedEarly = true;
+        break;
+      }
+
+      result.subrequestsMade += 1;
+      const outcome = await TelegramAPI.copyMessages(
+        this.env,
+        mirrorTask.chatId,
+        job.source_id,
+        chunks[c]!
+      );
+
+      if (outcome.kind === 'ok') {
+        sentDelta += outcome.copiedCount;
+        nextChunkIdx = c + 1;
+        continue;
+      }
+
+      stoppedEarly = true;
+      nextChunkIdx = c;
+
+      if (outcome.kind === 'rate_limited') {
+        result.rateLimitRetryAfterSec = Math.max(
+          result.rateLimitRetryAfterSec ?? 0,
+          outcome.retryAfterSec
+        );
+        status = 'PENDING';
+      } else if (outcome.kind === 'source_fatal') {
+        result.fatalSourceError = outcome.description;
+        status = 'FAILED';
+        error = outcome.description;
+      } else if (
+        outcome.kind === 'transient' &&
+        mirrorTask.attempts + 1 < CONFIG.MAX_RETRY_ATTEMPTS
+      ) {
+        attempts = mirrorTask.attempts + 1;
+        status = 'PENDING';
+        error = outcome.description;
+      } else {
+        failedDelta += countRemainingItems(chunks, c);
+        error = outcome.description;
+        const totalMirrorSent = Number(job.mirror_sent_count || 0) + sentDelta;
+        status = totalMirrorSent > 0 ? 'PARTIAL' : 'FAILED';
+        logEvent('warn', 'mirror_destination_delivery_failed', {
+          jobId: Number(job.id),
+          chatId: job.mirror_chat_id,
+          status,
+          description: outcome.description,
+        });
+      }
+      break;
+    }
+
+    if (!stoppedEarly) {
+      if (nextChunkIdx >= chunks.length) {
+        const totalMirrorFailed = Number(job.mirror_failed_count || 0) + failedDelta;
+        status = totalMirrorFailed > 0 ? 'PARTIAL' : 'DELIVERED';
+        if (status === 'DELIVERED') {
+          error = '';
+        }
+      } else {
+        // Oversized (>35 chunk) mirror batch continues seamlessly on the next wave
+        status = 'PENDING';
+      }
+    }
+
+    result.mirrorUpdate = {
+      sentDelta,
+      failedDelta,
+      nextChunkIdx,
+      attempts,
+      status,
+      error,
+    };
   }
 
   private async executeWavePool(
     job: BroadcastJobRow,
     chunks: number[][],
+    mirrorTask: MirrorWaveTask | null,
     waveTasks: WaveTask[]
   ): Promise<WaveExecutionResult> {
     const result: WaveExecutionResult = {
       waveSent: 0,
       waveFailed: 0,
+      waveReachedSubscribers: 0,
+      subrequestsMade: 0,
       rateLimitRetryAfterSec: null,
       fatalSourceError: null,
       deliveryUpdates: [],
       blockedUserIds: [],
       requeueList: [],
+      mirrorUpdate: null,
     };
 
     let taskIndex = 0;
-    const runWorker = async (): Promise<void> => {
+    const runSubscriberWorker = async (): Promise<void> => {
       while (true) {
         const idx = taskIndex++;
         if (idx >= waveTasks.length) return;
@@ -793,6 +1005,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
             break;
           }
 
+          result.subrequestsMade += 1;
           const outcome = await TelegramAPI.copyMessages(
             this.env,
             task.userId,
@@ -809,14 +1022,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           stoppedEarly = true;
 
           if (outcome.kind === 'blocked') {
-            if (task.userId > 0) {
-              result.blockedUserIds.push(task.userId);
-            } else {
-              logEvent('warn', 'sharing_destination_unreachable', {
-                chatId: task.userId,
-                description: outcome.description,
-              });
-            }
+            result.blockedUserIds.push(task.userId);
             result.waveFailed += countRemainingItems(chunks, c);
           } else if (outcome.kind === 'rate_limited') {
             result.rateLimitRetryAfterSec = Math.max(
@@ -845,7 +1051,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           break;
         }
 
-        // Giant-batch wave splitting (>40 chunks): checkpoint remaining chunks without incrementing attempts
+        // Giant-batch wave splitting (>35 chunks): checkpoint remaining chunks without incrementing attempts
         if (!stoppedEarly && task.endChunkIdx < chunks.length) {
           result.requeueList.push({
             userId: task.userId,
@@ -854,14 +1060,29 @@ export class BroadcastCoordinator extends DurableObject<Env> {
           });
         }
 
-        if (userDelivered > 0 && task.userId > 0) {
+        if (userDelivered > 0) {
+          if (task.nextChunkIdx === 0) {
+            result.waveReachedSubscribers += 1;
+          }
           result.deliveryUpdates.push({ userId: task.userId, count: userDelivered });
         }
       }
     };
 
-    const poolSize = Math.min(CONFIG.USER_CONCURRENCY, waveTasks.length);
-    await Promise.all(Array.from({ length: poolSize }, () => runWorker()));
+    const workers: Promise<void>[] = [];
+    const subPoolLimit = mirrorTask
+      ? Math.max(1, CONFIG.USER_CONCURRENCY - 1)
+      : CONFIG.USER_CONCURRENCY;
+    const subPoolSize = Math.min(subPoolLimit, waveTasks.length);
+
+    if (mirrorTask) {
+      workers.push(this.executeMirrorTask(job, chunks, mirrorTask, result));
+    }
+    for (let i = 0; i < subPoolSize; i++) {
+      workers.push(runSubscriberWorker());
+    }
+
+    await Promise.all(workers);
     return result;
   }
 
@@ -874,9 +1095,18 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   ): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
-        "UPDATE broadcast_jobs SET status = 'ABORTED', error_reason = ?, cursor_subscriber_id = ?, sent_count = sent_count + ?, failed_count = failed_count + ?, blocked_count = blocked_count + ? WHERE id = ?",
+        `UPDATE broadcast_jobs SET
+           status               = 'ABORTED',
+           error_reason         = ?,
+           cursor_subscriber_id = ?,
+           reached_subscribers  = reached_subscribers + ?,
+           sent_count           = sent_count + ?,
+           failed_count         = failed_count + ?,
+           blocked_count        = blocked_count + ?
+         WHERE id = ?`,
         fatalError,
         highestNewCursorId,
+        exec.waveReachedSubscribers,
         exec.waveSent,
         exec.waveFailed,
         exec.blockedUserIds.length,
@@ -895,7 +1125,7 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     });
 
     logEvent('error', 'broadcast_source_fatal', { jobId: Number(job.id), error: fatalError });
-    await this.flushPendingD1Commits(5).catch(() => {});
+    await this.flushPendingD1Commits(3).catch(() => {});
 
     const errMsg =
       `⚠️ <b>Broadcast Aborted — Source Error</b>\n\n` +
@@ -907,8 +1137,8 @@ export class BroadcastCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Atomically commits cursor advancement, retry checkpoints, and pending D1 stats
-   * BEFORE D1 network I/O so alarm retries never cause duplicate Telegram deliveries.
+   * Atomically commits cursor advancement, exact subscriber reach, isolated mirror
+   * progress, retry checkpoints, and pending D1 stats BEFORE D1 network I/O.
    */
   private commitWaveStateSync(
     jobId: number,
@@ -926,16 +1156,38 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       this.sql.exec(
         `UPDATE broadcast_jobs SET
            cursor_subscriber_id = ?,
+           reached_subscribers  = reached_subscribers + ?,
            sent_count           = sent_count + ?,
            failed_count         = failed_count + ?,
            blocked_count        = blocked_count + ?
          WHERE id = ?`,
         highestNewCursorId,
+        exec.waveReachedSubscribers,
         exec.waveSent,
         exec.waveFailed,
         exec.blockedUserIds.length,
         jobId
       );
+
+      if (exec.mirrorUpdate) {
+        this.sql.exec(
+          `UPDATE broadcast_jobs SET
+             mirror_status         = ?,
+             mirror_next_chunk_idx = ?,
+             mirror_attempts       = ?,
+             mirror_sent_count     = mirror_sent_count + ?,
+             mirror_failed_count   = mirror_failed_count + ?,
+             mirror_error          = ?
+           WHERE id = ?`,
+          exec.mirrorUpdate.status,
+          exec.mirrorUpdate.nextChunkIdx,
+          exec.mirrorUpdate.attempts,
+          exec.mirrorUpdate.sentDelta,
+          exec.mirrorUpdate.failedDelta,
+          exec.mirrorUpdate.error,
+          jobId
+        );
+      }
 
       if (exec.deliveryUpdates.length > 0 || exec.blockedUserIds.length > 0) {
         this.sql.exec(
@@ -968,8 +1220,31 @@ export class BroadcastCoordinator extends DurableObject<Env> {
     });
   }
 
-  private async completeJob(job: BroadcastJobRow): Promise<void> {
-    await this.flushPendingD1Commits(10);
+  /**
+   * Ensures job completion always executes with sufficient Free Tier subrequest headroom.
+   */
+  private async completeJobOrDefer(
+    job: BroadcastJobRow,
+    subrequestsUsedSoFar: number
+  ): Promise<void> {
+    const { ADMIN_IDS } = getCreds(this.env);
+    const pendingFlushes = Math.min(10, this.countPendingD1Commits());
+    const estimatedNeeded = pendingFlushes + 1 + ADMIN_IDS.length;
+
+    if (
+      subrequestsUsedSoFar > 0 &&
+      subrequestsUsedSoFar + estimatedNeeded > CONFIG.MAX_SUBREQUESTS_PER_ALARM
+    ) {
+      await this.scheduleNextAlarm(250);
+      return;
+    }
+
+    await this.completeJob(job, subrequestsUsedSoFar);
+  }
+
+  private async completeJob(job: BroadcastJobRow, subrequestsUsedSoFar: number): Promise<void> {
+    const maxFlush = Math.max(1, Math.min(10, CONFIG.MAX_SUBREQUESTS_PER_ALARM - subrequestsUsedSoFar - 2));
+    await this.flushPendingD1Commits(maxFlush);
 
     const freshJob = this.sql
       .exec<BroadcastJobRow>('SELECT * FROM broadcast_jobs WHERE id = ?', job.id)
@@ -992,34 +1267,53 @@ export class BroadcastCoordinator extends DurableObject<Env> {
       );
     });
 
+    const mirrorStatus = (freshJob.mirror_status || 'NONE') as MirrorDeliveryStatus;
+    const mirrorSummary =
+      freshJob.mirror_chat_id && mirrorStatus !== 'NONE'
+        ? {
+            chatId: freshJob.mirror_chat_id,
+            chatTitle: freshJob.mirror_chat_title || 'Mirror Destination',
+            status: mirrorStatus,
+            deliveredCount: Number(freshJob.mirror_sent_count || 0),
+            failedCount: Number(freshJob.mirror_failed_count || 0),
+            error: freshJob.mirror_error || '',
+          }
+        : null;
+
     await Repository.logCompletedBroadcast(this.env, {
       sourceId: freshJob.source_id,
       sourceTitle: freshJob.source_title,
       itemCount: Number(freshJob.total_items),
       subscriberCount: Number(freshJob.total_subscribers),
+      reachedSubscribers: Number(freshJob.reached_subscribers || 0),
       deliveredCount: Number(freshJob.sent_count),
       failedCount: Number(freshJob.failed_count),
       blockedCount: Number(freshJob.blocked_count),
       elapsed,
+      mirror: mirrorSummary,
     });
 
     logEvent('info', 'broadcast_job_completed', {
       jobId: Number(freshJob.id),
+      reachedSubscribers: Number(freshJob.reached_subscribers || 0),
       deliveredCount: Number(freshJob.sent_count),
       failedCount: Number(freshJob.failed_count),
       blockedCount: Number(freshJob.blocked_count),
+      mirrorStatus: mirrorSummary?.status || 'NONE',
+      mirrorDeliveredCount: mirrorSummary?.deliveredCount || 0,
       elapsedMs: elapsed,
     });
 
-    const elapsedDisplay = (elapsed / 1000).toFixed(1);
-    const reached = Math.max(0, Number(freshJob.total_subscribers) - Number(freshJob.blocked_count));
-    const summary =
-      `✅ <b>Broadcast Complete</b>\n\n` +
-      `• 📦 <b>Items Processed:</b> <code>${freshJob.total_items} / ${freshJob.total_items}</code>\n` +
-      `• 👥 <b>Subscribers Reached:</b> <code>${reached}</code>\n` +
-      `• 📬 <b>Total Deliveries:</b> <code>${freshJob.sent_count}</code>\n` +
-      `• ⚠️ <b>Failed / Blocked:</b> <code>${freshJob.failed_count}</code> (${freshJob.blocked_count} blocked)\n` +
-      `• ⏱ <b>Elapsed Time:</b> <code>${elapsedDisplay}s</code>`;
+    const summary = buildBroadcastCompletionText({
+      totalItems: Number(freshJob.total_items),
+      totalSubscribers: Number(freshJob.total_subscribers),
+      reachedSubscribers: Number(freshJob.reached_subscribers || 0),
+      sentCount: Number(freshJob.sent_count),
+      failedCount: Number(freshJob.failed_count),
+      blockedCount: Number(freshJob.blocked_count),
+      elapsedMs: elapsed,
+      mirror: mirrorSummary,
+    });
 
     await broadcastToAdmins(this.env, summary);
     await this.scheduleNextAlarm(500);

@@ -8,7 +8,6 @@ import type { TgMessage, TgUpdate } from '../types/telegram';
 import { Repository } from '../db/repository';
 import {
   getBroadcasterStub,
-  handleAdminForwardedMirrorCapture,
   handleAdminMessage,
   handleChatShared,
 } from './admin';
@@ -169,16 +168,6 @@ export async function routeTelegramUpdate(
     if (ADMIN_IDS.includes(chatId) && update.message.chat_shared) {
       await handleChatShared(env, chatId, update.message.chat_shared);
       return;
-    }
-
-    if (ADMIN_IDS.includes(chatId)) {
-      const trimmedText = (update.message.text || '').trim();
-      const isSlashCommand = trimmedText.startsWith('/');
-      const isLegacyCancel = trimmedText === 'Cancel' || trimmedText === '✖️ Cancel';
-      if (!isSlashCommand && !isLegacyCancel) {
-        const captured = await handleAdminForwardedMirrorCapture(env, chatId, update.message);
-        if (captured) return;
-      }
     }
 
     if (!isBroadcastablePost(update.message)) return;

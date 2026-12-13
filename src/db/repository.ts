@@ -160,9 +160,6 @@ export interface BackupTableDump {
   broadcastLog: Array<Record<string, unknown>>;
 }
 
-// Isolate-level fallback for capture mode if Worker deploys before migration 0004 runs
-const fallbackMirrorCaptureUntil = new Map<number, number>();
-
 function rowToSubscriber(row: Record<string, unknown> | null): SubscriberRecord | null {
   if (!row) return null;
   return {
@@ -695,61 +692,6 @@ export const Repository = {
         }));
     } catch {
       return [];
-    }
-  },
-
-  async setAdminMirrorCapture(env: Env, adminId: number, expiresAtMs: number): Promise<void> {
-    const id = Number(adminId);
-    fallbackMirrorCaptureUntil.set(id, expiresAtMs);
-    try {
-      await env.DB.prepare(
-        `INSERT INTO admin_mirror_capture (admin_id, expires_at)
-         VALUES (?, ?)
-         ON CONFLICT(admin_id) DO UPDATE SET expires_at = excluded.expires_at`
-      )
-        .bind(id, expiresAtMs)
-        .run();
-    } catch {
-      // Fallback map already updated for pre-migration deployments
-    }
-  },
-
-  async hasActiveAdminMirrorCapture(
-    env: Env,
-    adminId: number,
-    now: number = Date.now()
-  ): Promise<boolean> {
-    const id = Number(adminId);
-    try {
-      const row = await env.DB.prepare(
-        'SELECT expires_at FROM admin_mirror_capture WHERE admin_id = ?'
-      )
-        .bind(id)
-        .first<{ expires_at?: number }>();
-      if (!row || !row.expires_at) {
-        fallbackMirrorCaptureUntil.delete(id);
-        return false;
-      }
-      if (Number(row.expires_at) <= now) {
-        await this.clearAdminMirrorCapture(env, id);
-        return false;
-      }
-      return true;
-    } catch {
-      const fallbackExp = fallbackMirrorCaptureUntil.get(id) || 0;
-      if (fallbackExp > now) return true;
-      fallbackMirrorCaptureUntil.delete(id);
-      return false;
-    }
-  },
-
-  async clearAdminMirrorCapture(env: Env, adminId: number): Promise<void> {
-    const id = Number(adminId);
-    fallbackMirrorCaptureUntil.delete(id);
-    try {
-      await env.DB.prepare('DELETE FROM admin_mirror_capture WHERE admin_id = ?').bind(id).run();
-    } catch {
-      // Graceful no-op if migration 0004 has not been applied yet
     }
   },
 

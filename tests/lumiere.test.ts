@@ -20,7 +20,6 @@ import {
   type KnownChatRecord,
   type SharingDestinationRecord,
 } from '../src/db/repository';
-import { extractForwardedChatOrigin } from '../src/handlers/admin';
 import {
   buildD1BackupSql,
   buildMonthlyReportMessage,
@@ -31,7 +30,6 @@ import {
   buildAutoLinkedMirrorText,
   buildBroadcastCompletionText,
   buildCapacityProgressLine,
-  buildForwardCapturePromptText,
   buildInsightsText,
   buildMirrorSelectorKeyboard,
   buildMirrorSelectorText,
@@ -432,14 +430,9 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
       selectorKb.inline_keyboard[2]?.[1]?.url,
       'https://t.me/LumiereMediaBot?startchannel=mirror&admin=post_messages'
     );
-    assert.equal(selectorKb.inline_keyboard[3]?.[0]?.text, 'Forward Channel Post');
-    assert.equal(selectorKb.inline_keyboard[3]?.[0]?.callback_data, 'cfg_fwd');
-    assert.equal(selectorKb.inline_keyboard[3]?.[1]?.text, 'Refresh');
-    assert.equal(selectorKb.inline_keyboard[4]?.[0]?.text, 'Back');
-
-    const fwdPrompt = buildForwardCapturePromptText();
-    assert.ok(fwdPrompt.includes('3 minutes'));
-    assert.ok(fwdPrompt.includes('not</b> be queued as broadcasts'));
+    assert.equal(selectorKb.inline_keyboard[3]?.[0]?.text, 'Refresh');
+    assert.equal(selectorKb.inline_keyboard[3]?.[1]?.text, 'Back');
+    assert.equal(selectorKb.inline_keyboard.length, 4);
 
     const autoLinkedText = buildAutoLinkedMirrorText({
       chatTitle: 'New Releases Mirror',
@@ -520,79 +513,6 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
 
     assert.deepEqual(savedMirrorIds, ['-100777']);
     assert.deepEqual(removedKnownIds, ['-100777']);
-  });
-
-  it('intercepts forwarded channel posts during Forward Capture Mode without queueing a broadcast', async () => {
-    assert.equal(
-      extractForwardedChatOrigin({
-        message_id: 1,
-        chat: { id: 1001, type: 'private' },
-        forward_origin: {
-          type: 'channel',
-          chat: { id: -100444, type: 'channel', title: 'Legacy Channel' },
-        },
-      })?.id,
-      -100444
-    );
-    assert.equal(
-      extractForwardedChatOrigin({
-        message_id: 2,
-        chat: { id: 1001, type: 'private' },
-        forward_from_chat: { id: -100445, type: 'supergroup', title: 'Anon Group' },
-      })?.id,
-      -100445
-    );
-
-    const enqueuedBroadcasts: number[] = [];
-    const env = {
-      BOT_TOKEN: '',
-      WEBHOOK_SECRET: 'sec',
-      ADMIN_IDS: '1001',
-      SOURCE_ID: '-100999',
-      DB: {
-        prepare(sql: string) {
-          return {
-            bind() {
-              return this;
-            },
-            async first() {
-              if (sql.includes('admin_mirror_capture')) {
-                return { expires_at: Date.now() + 60_000 };
-              }
-              return null;
-            },
-            async run() {
-              return { meta: { changes: 1 } };
-            },
-          };
-        },
-      },
-      BROADCASTER: {
-        idFromName: () => 'global',
-        get: () => ({
-          async enqueuePost(_s: string, _t: string, msgId: number) {
-            enqueuedBroadcasts.push(msgId);
-            return { duplicate: false, firstMessage: true, itemCount: 1 };
-          },
-        }),
-      },
-    } as unknown as Env;
-
-    await routeTelegramUpdate(env, sharedDummyCtx, {
-      update_id: 30,
-      message: {
-        message_id: 99,
-        from: { id: 1001, first_name: 'Admin' },
-        chat: { id: 1001, type: 'private' },
-        forward_origin: {
-          type: 'channel',
-          chat: { id: -100444, type: 'channel', title: 'Legacy Channel' },
-        },
-        text: 'Channel post',
-      },
-    });
-
-    assert.deepEqual(enqueuedBroadcasts, []);
   });
 
   it('ignores non-admin chat_shared payloads', async () => {

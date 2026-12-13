@@ -304,7 +304,7 @@ export function buildMirrorSelectorText(
   if (chats.length === 0) {
     return (
       `<b>Select Mirror Destination</b>\n\n` +
-      `No groups or channels are tracked yet. Add the bot to a group or channel using the buttons below (it will auto-link as your Mirror Destination), or link an existing chat by forwarding a channel post or sending <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
+      `No groups or channels are tracked yet. Add the bot to a group or channel using the buttons below (it will auto-link as your Mirror Destination), or link an existing chat by sending <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
       `• <b>Tracked Chats:</b> <code>0</code>\n` +
       activeLine
     );
@@ -312,7 +312,7 @@ export function buildMirrorSelectorText(
 
   return (
     `<b>Select Mirror Destination</b>\n\n` +
-    `Choose a group or channel below, add the bot to a new chat to auto-link it, or link a pre-existing channel by forwarding a post.\n\n` +
+    `Choose a group or channel below, add the bot to a new chat to auto-link it, or send <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
     `• <b>Tracked Chats:</b> <code>${chats.length}</code>\n` +
     activeLine +
     pageLine
@@ -365,29 +365,11 @@ export function buildMirrorSelectorKeyboard(
   }
 
   rows.push([
-    { text: 'Forward Channel Post', callback_data: 'cfg_fwd' },
     { text: 'Refresh', callback_data: safePage > 0 ? `cfg_sel_p_${safePage}` : 'cfg_select' },
+    { text: 'Back', callback_data: 'cfg_back' },
   ]);
 
-  rows.push([{ text: 'Back', callback_data: 'cfg_back' }]);
-
   return { inline_keyboard: rows };
-}
-
-export function buildForwardCapturePromptText(): string {
-  return (
-    `<b>Link via Forwarded Post</b>\n\n` +
-    `Forward any post from your target channel or group into this chat now (expires in <b>3 minutes</b>).\n\n` +
-    `• Ensure the bot is already a member of that chat (or admin with post permission for channels).\n` +
-    `• Messages forwarded during this mode will <b>not</b> be queued as broadcasts.\n\n` +
-    `<i>Alternatively, send <code>/mirror &lt;chat_id&gt;</code> directly.</i>`
-  );
-}
-
-export function getForwardCaptureKeyboard(): InlineKeyboardMarkup {
-  return {
-    inline_keyboard: [[{ text: 'Cancel', callback_data: 'cfg_fwd_cancel' }]],
-  };
 }
 
 export function buildAutoLinkedMirrorText(dest: {

@@ -22,7 +22,6 @@ import {
   buildActiveJobText,
   buildCapacityProgressLine,
   buildConfigPanelText,
-  buildForwardCapturePromptText,
   buildMirrorSelectorKeyboard,
   buildMirrorSelectorText,
   buildProcessedSubscriberCardKeyboard,
@@ -33,13 +32,11 @@ import {
   buildRemoveReceiptText,
   buildSubscriberRequestCardText,
   getConfigInlineKeyboard,
-  getForwardCaptureKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
 } from '../telegram/ui';
 import {
-  FORWARD_CAPTURE_TTL_MS,
   buildReloadSnapshotText,
   executeConfigCommand,
   executeInsightsCommand,
@@ -572,7 +569,6 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
   if (data === 'cfg_select' || data.startsWith('cfg_sel_p_')) {
     const rawPage = data.startsWith('cfg_sel_p_') ? Number(data.slice('cfg_sel_p_'.length)) : 0;
     const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 0;
-    await Repository.clearAdminMirrorCapture(env, adminId);
     await TelegramAPI.answerCallbackQuery(env, queryId);
     await renderMirrorSelectorInPlace(env, message, adminId, page);
     return;
@@ -586,7 +582,6 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
       return;
     }
 
-    await Repository.clearAdminMirrorCapture(env, adminId);
     await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination updated.');
     await editCallbackMessage(
       env,
@@ -597,27 +592,7 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
     return;
   }
 
-  if (data === 'cfg_fwd') {
-    await Repository.setAdminMirrorCapture(env, adminId, Date.now() + FORWARD_CAPTURE_TTL_MS);
-    await TelegramAPI.answerCallbackQuery(env, queryId);
-    await editCallbackMessage(
-      env,
-      message,
-      buildForwardCapturePromptText(),
-      getForwardCaptureKeyboard()
-    );
-    return;
-  }
-
-  if (data === 'cfg_fwd_cancel') {
-    await Repository.clearAdminMirrorCapture(env, adminId);
-    await TelegramAPI.answerCallbackQuery(env, queryId, 'Cancelled.');
-    await renderMirrorSelectorInPlace(env, message, adminId, 0);
-    return;
-  }
-
   if (data === 'cfg_back') {
-    await Repository.clearAdminMirrorCapture(env, adminId);
     const dest = await Repository.getSharingDestination(env);
     await TelegramAPI.answerCallbackQuery(env, queryId);
     await editCallbackMessage(
@@ -659,7 +634,6 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
   }
 
   if (data === 'cfg_clear') {
-    await Repository.clearAdminMirrorCapture(env, adminId);
     await Repository.clearSharingDestination(env);
     await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination removed.');
     await editCallbackMessage(

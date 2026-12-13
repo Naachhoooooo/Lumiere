@@ -4,7 +4,7 @@
 
 import { CONFIG, escapeHtml, formatDisplayName, formatTelegramHandle } from '../config';
 import { getCreds, type Env } from '../env';
-import type { TgChat, TgChatShared, TgMessage } from '../types/telegram';
+import type { TgChatShared } from '../types/telegram';
 import {
   Repository,
   type SharingDestinationRecord,
@@ -25,13 +25,10 @@ import {
   formatDestinationType,
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
-  getForwardCaptureKeyboard,
   getLiveJobControlKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
 } from '../telegram/ui';
-
-export const FORWARD_CAPTURE_TTL_MS = 3 * 60 * 1000;
 
 export type LinkMirrorResult =
   | { ok: true; destination: SharingDestinationRecord }
@@ -79,10 +76,6 @@ export async function handleAdminMessage(
   const parts = text.trim().split(/\s+/);
   const rawCmd = parts[0] || '';
   const cmd = rawCmd.startsWith('/') ? rawCmd.split('@')[0]!.toLowerCase() : '';
-
-  if (cmd) {
-    await Repository.clearAdminMirrorCapture(env, chatId);
-  }
 
   if (cmd === '/start' || cmd === '/help') {
     const sourceInfo = await Repository.ensureSourceSynced(env, null, false);
@@ -159,7 +152,6 @@ export async function handleAdminMessage(
   }
 
   if (text === 'Cancel' || text === '✖️ Cancel') {
-    await Repository.clearAdminMirrorCapture(env, chatId);
     await TelegramAPI.sendMessage(
       env,
       chatId,
@@ -227,7 +219,6 @@ export async function handleAdminMessage(
 }
 
 export async function executeConfigCommand(env: Env, adminChatId: number): Promise<void> {
-  await Repository.clearAdminMirrorCapture(env, adminChatId);
   const dest = await Repository.getSharingDestination(env);
   await TelegramAPI.sendMessage(
     env,
@@ -389,94 +380,11 @@ async function linkSharingDestinationById(
   );
 }
 
-export function extractForwardedChatOrigin(msg: TgMessage): TgChat | null {
-  const origin = msg.forward_origin;
-  if (origin) {
-    if (origin.type === 'channel' && origin.chat && origin.chat.type === 'channel') {
-      return origin.chat;
-    }
-    if (
-      origin.type === 'chat' &&
-      origin.sender_chat &&
-      (origin.sender_chat.type === 'group' ||
-        origin.sender_chat.type === 'supergroup' ||
-        origin.sender_chat.type === 'channel')
-    ) {
-      return origin.sender_chat;
-    }
-  }
-
-  if (
-    msg.forward_from_chat &&
-    (msg.forward_from_chat.type === 'channel' ||
-      msg.forward_from_chat.type === 'group' ||
-      msg.forward_from_chat.type === 'supergroup')
-  ) {
-    return msg.forward_from_chat;
-  }
-
-  return null;
-}
-
-/**
- * Intercepts admin messages while Forward Capture Mode is active so forwarded
- * channel/group posts register and link as the Mirror Destination instead of
- * triggering a direct-forward subscriber broadcast.
- */
-export async function handleAdminForwardedMirrorCapture(
-  env: Env,
-  adminChatId: number,
-  msg: TgMessage
-): Promise<boolean> {
-  const isCapturing = await Repository.hasActiveAdminMirrorCapture(env, adminChatId);
-  if (!isCapturing) return false;
-
-  const originChat = extractForwardedChatOrigin(msg);
-  if (!originChat) {
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      `<b>No Channel or Group Detected</b>\n\n` +
-        `Forward a post directly from a channel or anonymous group (not a personal chat), send <code>/mirror &lt;chat_id&gt;</code>, or tap <b>Cancel</b> below.`,
-      getForwardCaptureKeyboard()
-    );
-    return true;
-  }
-
-  const result = await verifyAndSaveMirrorDestination(
-    env,
-    adminChatId,
-    String(originChat.id),
-    originChat.title,
-    originChat.username
-  );
-
-  if (!result.ok) {
-    await TelegramAPI.sendMessage(
-      env,
-      adminChatId,
-      result.htmlError,
-      getForwardCaptureKeyboard()
-    );
-    return true;
-  }
-
-  await Repository.clearAdminMirrorCapture(env, adminChatId);
-  await TelegramAPI.sendMessage(
-    env,
-    adminChatId,
-    buildConfigPanelText(result.destination),
-    getConfigInlineKeyboard(result.destination)
-  );
-  return true;
-}
-
 export async function handleChatShared(
   env: Env,
   adminChatId: number,
   chatShared: TgChatShared
 ): Promise<void> {
-  await Repository.clearAdminMirrorCapture(env, adminChatId);
   await linkSharingDestinationById(
     env,
     adminChatId,

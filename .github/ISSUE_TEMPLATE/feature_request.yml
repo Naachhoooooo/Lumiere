@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new feature or improvement for Lumiere
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or limitation are you trying to solve?
+      placeholder: Describe the problem or workflow...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like this feature to work from a moderator or subscriber perspective?
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Cloudflare Free Tier / Telegram considerations
+      description: Optional notes on rate limits, D1 usage, or backwards compatibility.
+    validations:
+      required: false

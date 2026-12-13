@@ -1,5 +1,5 @@
 # ============================================================================
-# LUMIERE V12.1 — LOCAL DEVELOPMENT & WEBHOOK SCRIPT ENVIRONMENT TEMPLATE
+# LUMIERE V12.2 — LOCAL DEVELOPMENT & WEBHOOK SCRIPT ENVIRONMENT TEMPLATE
 # ============================================================================
 # Copy this file to `.dev.vars` (git-ignored) and fill in your real values.
 # Never commit `.dev.vars` or paste real tokens into `wrangler.jsonc`.

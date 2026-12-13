@@ -14,6 +14,7 @@
     "db:migrate:remote": "wrangler d1 migrations apply lumiere-db --remote",
     "deploy": "npm run typecheck && wrangler deploy",
     "deploy:full": "npm run typecheck && npm run db:migrate:remote && wrangler deploy",
+    "setup": "node scripts/setup.mjs",
     "webhook:set": "node scripts/setup-webhook.mjs set",
     "webhook:info": "node scripts/setup-webhook.mjs info",
     "webhook:delete": "node scripts/setup-webhook.mjs delete"

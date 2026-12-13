@@ -24,11 +24,12 @@
     }
   },
   // Cloudflare D1 Database (System of Record + Free 7-day Time Travel)
+  // Omit "database_id" so "Deploy to Cloudflare" auto-provisions lumiere-db on your account.
+  // For CLI deploys, run `npm run setup` (or `npx wrangler d1 create lumiere-db`) to bind your UUID.
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "lumiere-db",
-      "database_id": "ea4cccd9-a5bb-494d-99be-88355b29535c",
       "migrations_dir": "migrations"
     }
   ],

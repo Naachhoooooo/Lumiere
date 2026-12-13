@@ -17,6 +17,8 @@ dist/
 
 # Generated Wrangler / editor / local agent artifacts
 .agents/
+.aistudio/
+public/assets/aistudio/
 AGENTS.md
 .DS_Store
 Thumbs.db

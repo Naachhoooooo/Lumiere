@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Lumiere
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please **redact** any `BOT_TOKEN`, `WEBHOOK_SECRET`, or private subscriber data before submitting.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce this issue?
+      placeholder: |
+        1. Configure ...
+        2. Send command / post media ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lumiere version / commit
+      description: Output of GET /health or git commit SHA
+      placeholder: "12.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (secrets redacted)
+      description: Any Cloudflare Worker logs, Wrangler output, or Telegram API error responses.
+      render: shell
+    validations:
+      required: false

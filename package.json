@@ -1,11 +1,11 @@
 {
   "name": "lumiere",
-  "version": "12.1.0",
+  "version": "12.2.0",
   "private": true,
   "type": "module",
   "description": "Production serverless Telegram media distribution node for Cloudflare Workers Free Tier (D1 + SQLite Durable Object).",
   "scripts": {
-    "dev": "wrangler dev --port 3000 --ip 0.0.0.0",
+    "dev": "wrangler dev",
     "typecheck": "tsc --noEmit && tsc -p tests/tsconfig.json --noEmit",
     "types": "wrangler types",
     "test": "node scripts/run-tests.mjs",

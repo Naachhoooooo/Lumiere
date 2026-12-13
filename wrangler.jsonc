@@ -5,6 +5,10 @@
   "compatibility_date": "2026-12-11",
   "preview_urls": false,
   "upload_source_maps": true,
+  "dev": {
+    "ip": "0.0.0.0",
+    "port": 3000
+  },
   // Preserve Dashboard-managed plaintext variables (ADMIN_IDS, SOURCE_ID) on wrangler deploy
   "keep_vars": true,
   // Full production observability: Workers Logs + Traces

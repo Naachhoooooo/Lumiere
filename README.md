@@ -1,6 +1,6 @@
 <div align="center">
 
-# Lumiere
+# 🎬Lumiere
 
 **A serverless Telegram media-distribution bot built for the Cloudflare Workers Free Tier.**
 

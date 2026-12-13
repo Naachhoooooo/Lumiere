@@ -23,11 +23,17 @@ import {
   type SharingDestinationRecord,
 } from '../src/db/repository';
 import {
+  evaluateBotPostPermission,
+  normalizeMirrorTargetInput,
+  verifyAndSaveMirrorDestination,
+} from '../src/handlers/admin';
+import {
   buildD1BackupSql,
   buildMonthlyReportMessage,
   toSqlLiteral,
 } from '../src/handlers/monthlyReport';
 import { routeTelegramUpdate } from '../src/handlers/router';
+import { resetPassiveKnownChatCache } from '../src/handlers/telemetry';
 import {
   buildAutoLinkedMirrorText,
   buildBroadcastCompletionText,
@@ -551,6 +557,386 @@ describe('Admin direct-forward broadcast & UI helpers', () => {
       },
     });
     assert.equal(sharingSaved, false);
+  });
+});
+
+describe('Already-joined chat discovery, @username linking, and permission warnings', () => {
+  it('normalizes negative chat IDs, @username handles, and t.me links while rejecting invalid targets', () => {
+    assert.deepEqual(normalizeMirrorTargetInput('-1001234567890'), {
+      kind: 'id',
+      value: '-1001234567890',
+    });
+    assert.deepEqual(normalizeMirrorTargetInput('@public_mirror'), {
+      kind: 'username',
+      value: '@public_mirror',
+    });
+    assert.deepEqual(normalizeMirrorTargetInput('https://t.me/public_mirror'), {
+      kind: 'username',
+      value: '@public_mirror',
+    });
+    assert.deepEqual(normalizeMirrorTargetInput('t.me/MoviesHub'), {
+      kind: 'username',
+      value: '@MoviesHub',
+    });
+
+    assert.equal(normalizeMirrorTargetInput('123456789'), null);
+    assert.equal(normalizeMirrorTargetInput('https://t.me/+privateInviteHash'), null);
+    assert.equal(normalizeMirrorTargetInput('plain_text'), null);
+    assert.equal(normalizeMirrorTargetInput(''), null);
+  });
+
+  it('evaluates bot posting rights accurately without false alarms', () => {
+    // Channel without admin or without can_post_messages -> warns
+    assert.ok(
+      evaluateBotPostPermission(
+        { id: -10011, type: 'channel', title: 'News' },
+        { status: 'member' }
+      )?.includes('administrator')
+    );
+    assert.ok(
+      evaluateBotPostPermission(
+        { id: -10011, type: 'channel', title: 'News' },
+        { status: 'administrator', can_post_messages: false }
+      )?.includes('Post Messages')
+    );
+    // Channel admin with post rights -> clean
+    assert.equal(
+      evaluateBotPostPermission(
+        { id: -10011, type: 'channel', title: 'News' },
+        { status: 'administrator', can_post_messages: true }
+      ),
+      undefined
+    );
+
+    // Group where bot is regular member & members can send -> clean (neither user nor bot needs admin)
+    assert.equal(
+      evaluateBotPostPermission(
+        { id: -10022, type: 'supergroup', title: 'Friends', permissions: { can_send_messages: true } },
+        { status: 'member' }
+      ),
+      undefined
+    );
+    // Group where non-admins cannot send messages -> warns
+    assert.ok(
+      evaluateBotPostPermission(
+        { id: -10022, type: 'supergroup', title: 'Locked Group', permissions: { can_send_messages: false } },
+        { status: 'member' }
+      )?.includes('disables Send Messages')
+    );
+    // Group where bot is restricted from sending -> warns
+    assert.ok(
+      evaluateBotPostPermission(
+        { id: -10022, type: 'supergroup', title: 'Friends' },
+        { status: 'restricted', is_member: true, can_send_messages: false }
+      )?.includes('restricted')
+    );
+    // Missing botMember (API failure) -> no false alarm
+    assert.equal(
+      evaluateBotPostPermission({ id: -10022, type: 'channel', title: 'News' }, null),
+      undefined
+    );
+  });
+
+  it('resolves /mirror @username to canonical numeric ID, blocks SOURCE_ID/private, and warns if channel lacks post rights', async () => {
+    const savedRows: Array<{ chatId: string; chatTitle: string; chatType: string }> = [];
+    const env = {
+      BOT_TOKEN: '555000:TEST_TOKEN_USERNAME',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: {
+        prepare(sql: string) {
+          let bound: unknown[] = [];
+          return {
+            bind(...args: unknown[]) {
+              bound = args;
+              return this;
+            },
+            async run() {
+              if (sql.includes('INSERT INTO sharing_destination')) {
+                savedRows.push({
+                  chatId: String(bound[0]),
+                  chatTitle: String(bound[1]),
+                  chatType: String(bound[2]),
+                });
+              }
+              return { meta: { changes: 1 } };
+            },
+            async first() {
+              return null;
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+      if (url.endsWith('/getMe')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 555000, is_bot: true, username: 'lumiere_test_bot' } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/getChat')) {
+        if (body.chat_id === '@public_mirror') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { id: -100888, type: 'channel', title: 'Public Mirror', username: 'public_mirror' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (body.chat_id === '@source_vault') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { id: -100999, type: 'channel', title: 'Source Vault', username: 'source_vault' },
+            }),
+            { status: 200 }
+          );
+        }
+        if (body.chat_id === '@some_person') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { id: 4242, type: 'private', first_name: 'Person', username: 'some_person' },
+            }),
+            { status: 200 }
+          );
+        }
+      }
+      if (url.endsWith('/getChatMember')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { status: 'administrator', can_post_messages: false },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 400 });
+    }) as typeof fetch;
+
+    try {
+      const okRes = await verifyAndSaveMirrorDestination(env, 1001, '@public_mirror');
+      assert.equal(okRes.ok, true);
+      if (okRes.ok) {
+        assert.equal(okRes.destination.chatId, '-100888');
+        assert.ok(okRes.permissionWarning?.includes('Post Messages'));
+        const panelText = buildMirrorSettingsText(okRes.destination, okRes.permissionWarning);
+        assert.ok(panelText.includes('Permission Warning'));
+        assert.ok(panelText.includes('Post Messages'));
+      }
+      assert.equal(savedRows.length, 1);
+      assert.equal(savedRows[0]!.chatId, '-100888');
+
+      // @source_vault resolves to SOURCE_ID -> must be rejected
+      const srcRes = await verifyAndSaveMirrorDestination(env, 1001, '@source_vault');
+      assert.equal(srcRes.ok, false);
+
+      // @some_person resolves to private chat -> must be rejected
+      const privRes = await verifyAndSaveMirrorDestination(env, 1001, '@some_person');
+      assert.equal(privRes.ok, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('auto-links already-joined groups via Add to Group (/start@bot mirror) or /mirror in DM only, deduplicates rapid joins, and throttles passive discovery', async () => {
+    resetPassiveKnownChatCache();
+
+    const sentMessages: Array<{ chat_id: number | string; text: string }> = [];
+    const passiveKnownUpserts: string[] = [];
+    let currentDestRow: Record<string, unknown> | null = null;
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+
+    const trackingCtx = {
+      waitUntil(promise: Promise<unknown>) {
+        waitUntilPromises.push(promise);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const env = {
+      BOT_TOKEN: '555001:TEST_TOKEN_GROUP',
+      WEBHOOK_SECRET: 'sec',
+      ADMIN_IDS: '1001',
+      SOURCE_ID: '-100999',
+      DB: {
+        prepare(sql: string) {
+          let bound: unknown[] = [];
+          return {
+            bind(...args: unknown[]) {
+              bound = args;
+              return this;
+            },
+            async run() {
+              if (sql.includes('INSERT INTO sharing_destination')) {
+                currentDestRow = {
+                  chat_id: String(bound[0]),
+                  chat_title: String(bound[1]),
+                  chat_type: String(bound[2]),
+                  chat_username: String(bound[3]),
+                  configured_by_id: Number(bound[4]),
+                  updated_at: Number(bound[5]),
+                  is_enabled: 1,
+                  total_broadcasts: 0,
+                  total_items_delivered: 0,
+                  total_failures: 0,
+                  last_delivery_status: '',
+                  last_delivery_items: 0,
+                  last_delivery_expected: 0,
+                  last_delivery_at: 0,
+                  last_error: '',
+                };
+              }
+              if (sql.includes('INSERT INTO known_chats')) {
+                passiveKnownUpserts.push(String(bound[0]));
+              }
+              return { meta: { changes: 1 } };
+            },
+            async first() {
+              if (sql.includes('FROM sharing_destination')) {
+                return currentDestRow;
+              }
+              return null;
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+      if (url.endsWith('/getMe')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 555001, is_bot: true, username: 'lumiere_group_bot' } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/getChat')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              id: Number(body.chat_id),
+              type: 'supergroup',
+              title: 'Existing Friends Group',
+              permissions: { can_send_messages: true },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/getChatMember')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { status: 'member' } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/sendMessage')) {
+        sentMessages.push({ chat_id: body.chat_id, text: body.text });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      // 1. Moderator taps "Add to Group" on an already-joined group -> /start@lumiere_group_bot mirror
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 30,
+        message: {
+          message_id: 1,
+          from: { id: 1001, first_name: 'Admin' },
+          chat: { id: -100555, type: 'supergroup', title: 'Existing Friends Group' },
+          text: '/start@lumiere_group_bot mirror',
+        },
+      });
+
+      assert.equal(sentMessages.length, 1);
+      assert.equal(sentMessages[0]!.chat_id, 1001, 'must confirm privately in DM, never in the group');
+      assert.ok(sentMessages[0]!.text.includes('Existing Friends Group'));
+
+      // 2. Duplicate /start@lumiere_group_bot mirror within 15s (e.g., right after my_chat_member) -> suppressed
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 31,
+        message: {
+          message_id: 2,
+          from: { id: 1001, first_name: 'Admin' },
+          chat: { id: -100555, type: 'supergroup', title: 'Existing Friends Group' },
+          text: '/start@lumiere_group_bot mirror',
+        },
+      });
+      assert.equal(sentMessages.length, 1, 'rapid duplicate startgroup=mirror must not double-DM');
+
+      // 3. Explicit /mirror inside another already-joined group -> links & confirms privately in DM
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 32,
+        message: {
+          message_id: 3,
+          from: { id: 1001, first_name: 'Admin' },
+          chat: { id: -100556, type: 'supergroup', title: 'Second Group' },
+          text: '/mirror',
+        },
+      });
+      assert.equal(sentMessages.length, 2);
+      assert.equal(sentMessages[1]!.chat_id, 1001);
+
+      // 4. Non-admin typing /mirror in a group -> ignored (no DM or group reply)
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 33,
+        message: {
+          message_id: 4,
+          from: { id: 9999, first_name: 'RandomUser' },
+          chat: { id: -100557, type: 'supergroup', title: 'Third Group' },
+          text: '/mirror',
+        },
+      });
+      assert.equal(sentMessages.length, 2);
+
+      // 5. Passive discovery from non-source channel posts: recorded once, then throttled
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 34,
+        channel_post: {
+          message_id: 10,
+          chat: { id: -100666, type: 'channel', title: 'Old Archive Channel', username: 'old_archive' },
+          text: 'Hello archive',
+        },
+      });
+      await routeTelegramUpdate(env, trackingCtx, {
+        update_id: 35,
+        channel_post: {
+          message_id: 11,
+          chat: { id: -100666, type: 'channel', title: 'Old Archive Channel', username: 'old_archive' },
+          text: 'Second post in same channel',
+        },
+      });
+      await Promise.all(waitUntilPromises);
+
+      const archiveWrites = passiveKnownUpserts.filter((id) => id === '-100666');
+      assert.equal(archiveWrites.length, 1, 'passive channel tracking must throttle duplicate D1 writes');
+      assert.equal(
+        passiveKnownUpserts.includes('-100999'),
+        false,
+        'SOURCE_ID must never enter passive known_chats'
+      );
+      assert.equal(
+        sentMessages.some((m) => String(m.chat_id).startsWith('-')),
+        false,
+        'group mirror commands must never post replies inside group chats'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      resetPassiveKnownChatCache();
+    }
   });
 });
 

@@ -582,11 +582,18 @@ async function handleConfigCallback(env: Env, cq: TgCallbackQuery): Promise<void
       return;
     }
 
-    await TelegramAPI.answerCallbackQuery(env, queryId, 'Mirror destination updated.');
+    await TelegramAPI.answerCallbackQuery(
+      env,
+      queryId,
+      result.permissionWarning
+        ? 'Mirror updated — check permission warning.'
+        : 'Mirror destination updated.',
+      Boolean(result.permissionWarning)
+    );
     await editCallbackMessage(
       env,
       message,
-      buildConfigPanelText(result.destination),
+      buildConfigPanelText(result.destination, result.permissionWarning),
       getConfigInlineKeyboard(result.destination)
     );
     return;

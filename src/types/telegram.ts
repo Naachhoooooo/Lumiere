@@ -11,6 +11,10 @@ export interface TgUser {
   is_premium?: boolean;
 }
 
+export interface TgChatPermissions {
+  can_send_messages?: boolean;
+}
+
 export interface TgChat {
   id: number;
   type: 'private' | 'group' | 'supergroup' | 'channel';
@@ -18,6 +22,7 @@ export interface TgChat {
   username?: string;
   first_name?: string;
   last_name?: string;
+  permissions?: TgChatPermissions;
 }
 
 export interface TgDocument {
@@ -117,6 +122,8 @@ export interface TgMessageReactionUpdated {
 export interface TgChatMember {
   status: 'creator' | 'administrator' | 'member' | 'restricted' | 'left' | 'kicked';
   is_member?: boolean;
+  can_post_messages?: boolean;
+  can_send_messages?: boolean;
   user?: TgUser;
 }
 

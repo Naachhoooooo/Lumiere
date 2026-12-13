@@ -6,14 +6,46 @@ import { formatDisplayName } from '../config';
 import { getCreds, type Env } from '../env';
 import type { TgMessage, TgUpdate } from '../types/telegram';
 import { Repository } from '../db/repository';
+import { TelegramAPI } from '../telegram/client';
 import {
   getBroadcasterStub,
   handleAdminMessage,
   handleChatShared,
+  handleGroupMirrorLinkCommand,
 } from './admin';
 import { handleCallbackQuery } from './callbacks';
-import { handleBotChatMemberUpdate, handleMessageReaction } from './telemetry';
+import {
+  handleBotChatMemberUpdate,
+  handleMessageReaction,
+  recordPassiveKnownChat,
+} from './telemetry';
 import { handleRegularUserMessage } from './user';
+
+interface ParsedGroupMirrorCommand {
+  kind: 'start_mirror' | 'mirror';
+  targetBot?: string;
+}
+
+function parseGroupMirrorCommand(text: string): ParsedGroupMirrorCommand | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) return null;
+
+  const parts = trimmed.split(/\s+/);
+  const rawCmd = parts[0] || '';
+  const [baseCmd, mention] = rawCmd.split('@');
+  const cmd = (baseCmd || '').toLowerCase();
+  const targetBot = mention ? mention.toLowerCase() : undefined;
+
+  if (cmd === '/start' && (parts[1] || '').toLowerCase() === 'mirror') {
+    return { kind: 'start_mirror', targetBot };
+  }
+
+  if ((cmd === '/mirror' || cmd === '/config') && !parts[1]) {
+    return { kind: 'mirror', targetBot };
+  }
+
+  return null;
+}
 
 function isBroadcastablePost(msg: TgMessage | undefined): boolean {
   if (!msg) return false;
@@ -151,7 +183,11 @@ export async function routeTelegramUpdate(
   }
 
   if (update.channel_post) {
-    await handleSourcePost(env, update.channel_post, false);
+    if (SOURCE_ID && String(update.channel_post.chat.id) === SOURCE_ID) {
+      await handleSourcePost(env, update.channel_post, false);
+    } else {
+      ctx.waitUntil(recordPassiveKnownChat(env, update.channel_post.chat));
+    }
     return;
   }
 
@@ -161,7 +197,33 @@ export async function routeTelegramUpdate(
       return;
     }
 
-    if (update.message.chat.type !== 'private') return;
+    if (update.message.chat.type !== 'private') {
+      const fromId = Number(update.message.from?.id || 0);
+      const parsedGroupCmd =
+        !update.message.from?.is_bot && ADMIN_IDS.includes(fromId)
+          ? parseGroupMirrorCommand(update.message.text || '')
+          : null;
+
+      if (parsedGroupCmd) {
+        if (parsedGroupCmd.targetBot) {
+          const botUsername = (await TelegramAPI.getBotUsername(env)).toLowerCase();
+          if (botUsername && parsedGroupCmd.targetBot !== botUsername) {
+            ctx.waitUntil(recordPassiveKnownChat(env, update.message.chat));
+            return;
+          }
+        }
+        await handleGroupMirrorLinkCommand(
+          env,
+          update.message,
+          parsedGroupCmd.kind === 'start_mirror'
+        );
+        return;
+      }
+
+      ctx.waitUntil(recordPassiveKnownChat(env, update.message.chat));
+      return;
+    }
+
     if (update.message.from?.is_bot) return;
 
     const chatId = Number(update.message.chat.id);

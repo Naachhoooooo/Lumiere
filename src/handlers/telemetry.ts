@@ -4,13 +4,79 @@
 
 import { escapeHtml, formatTelegramHandle } from '../config';
 import { getCreds, type Env } from '../env';
-import type { TgChatMemberUpdated, TgMessageReactionUpdated } from '../types/telegram';
+import type { TgChat, TgChatMemberUpdated, TgMessageReactionUpdated } from '../types/telegram';
 import { Repository } from '../db/repository';
 import {
   broadcastToAdmins,
   buildAutoLinkedMirrorText,
   getMirrorAutoLinkedKeyboard,
 } from '../telegram/ui';
+import { evaluateBotPostPermission } from './admin';
+
+const PASSIVE_KNOWN_CHAT_TTL_MS = 30 * 60 * 1000;
+const PASSIVE_KNOWN_CHAT_CACHE_MAX = 500;
+
+interface CachedKnownChat {
+  title: string;
+  username: string;
+  recordedAt: number;
+}
+
+const passiveKnownChatCache = new Map<string, CachedKnownChat>();
+
+export function resetPassiveKnownChatCache(): void {
+  passiveKnownChatCache.clear();
+}
+
+function rememberPassiveChat(chatId: string, title: string, username: string, now: number): void {
+  if (passiveKnownChatCache.size >= PASSIVE_KNOWN_CHAT_CACHE_MAX && !passiveKnownChatCache.has(chatId)) {
+    const oldestKey = passiveKnownChatCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      passiveKnownChatCache.delete(oldestKey);
+    }
+  }
+  passiveKnownChatCache.set(chatId, { title, username, recordedAt: now });
+}
+
+/**
+ * Passively registers non-source groups and channels the bot already belongs to
+ * into D1 known_chats with a 30-minute per-isolate throttle so busy chats consume
+ * virtually zero Cloudflare Free Tier D1 write quota.
+ */
+export async function recordPassiveKnownChat(
+  env: Env,
+  chat: TgChat | undefined
+): Promise<void> {
+  if (!chat || chat.type === 'private') return;
+  const chatId = String(chat.id);
+  if (!/^-\d{5,20}$/.test(chatId)) return;
+
+  const { SOURCE_ID } = getCreds(env);
+  if (SOURCE_ID && chatId === SOURCE_ID) return;
+
+  const chatTitle = chat.title || 'Unnamed Group/Channel';
+  const chatUsername = formatTelegramHandle(chat.username);
+  const now = Date.now();
+
+  const cached = passiveKnownChatCache.get(chatId);
+  if (
+    cached &&
+    cached.title === chatTitle &&
+    cached.username === chatUsername &&
+    now - cached.recordedAt < PASSIVE_KNOWN_CHAT_TTL_MS
+  ) {
+    return;
+  }
+
+  rememberPassiveChat(chatId, chatTitle, chatUsername, now);
+
+  await Repository.upsertKnownChat(env, {
+    chatId,
+    chatTitle,
+    chatType: chat.type || 'unknown',
+    chatUsername,
+  });
+}
 
 export async function handleMessageReaction(
   env: Env,
@@ -54,6 +120,7 @@ export async function handleBotChatMemberUpdate(
   const chatUsername = formatTelegramHandle(myChatMember.chat.username);
 
   if (!isIn) {
+    passiveKnownChatCache.delete(chatId);
     await Repository.removeKnownChat(env, chatId);
     return;
   }
@@ -70,6 +137,8 @@ export async function handleBotChatMemberUpdate(
     return;
   }
 
+  rememberPassiveChat(chatId, chatTitle, chatUsername, Date.now());
+
   if (wasOut) {
     await Repository.setSharingDestination(env, {
       chatId,
@@ -79,9 +148,21 @@ export async function handleBotChatMemberUpdate(
       configuredById: Number(myChatMember.from?.id || 0),
     });
 
+    const permissionWarning = evaluateBotPostPermission(
+      myChatMember.chat,
+      myChatMember.new_chat_member || null
+    );
+
     await broadcastToAdmins(
       env,
-      buildAutoLinkedMirrorText({ chatTitle, chatType, chatId, chatUsername }),
+      buildAutoLinkedMirrorText({
+        chatTitle,
+        chatType,
+        chatId,
+        chatUsername,
+        permissionWarning,
+        source: 'joined',
+      }),
       getMirrorAutoLinkedKeyboard()
     );
     return;

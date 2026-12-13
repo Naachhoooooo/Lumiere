@@ -4,7 +4,7 @@
 
 import { CONFIG, escapeHtml, formatDisplayName, formatTelegramHandle } from '../config';
 import { getCreds, type Env } from '../env';
-import type { TgChatShared } from '../types/telegram';
+import type { TgChat, TgChatMember, TgChatShared, TgMessage } from '../types/telegram';
 import {
   Repository,
   type SharingDestinationRecord,
@@ -14,6 +14,7 @@ import { TelegramAPI } from '../telegram/client';
 import {
   buildActiveJobText,
   buildAdminControlPanelText,
+  buildAutoLinkedMirrorText,
   buildConfigPanelText,
   buildInsightsText,
   buildQueuePanelText,
@@ -26,13 +27,84 @@ import {
   getAdminControlPanelKeyboard,
   getConfigInlineKeyboard,
   getLiveJobControlKeyboard,
+  getMirrorAutoLinkedKeyboard,
   getQueueControlKeyboard,
   syncQueuePanelsAcrossAdmins,
 } from '../telegram/ui';
 
+const GROUP_AUTOLINK_DEDUP_WINDOW_MS = 15_000;
+
 export type LinkMirrorResult =
-  | { ok: true; destination: SharingDestinationRecord }
+  | { ok: true; destination: SharingDestinationRecord; permissionWarning?: string }
   | { ok: false; reason: string; htmlError: string };
+
+export interface NormalizedMirrorTarget {
+  kind: 'id' | 'username';
+  value: string;
+}
+
+export function normalizeMirrorTargetInput(rawInput: string): NormalizedMirrorTarget | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  if (/^-\d{5,20}$/.test(trimmed) && Number(trimmed) < 0) {
+    return { kind: 'id', value: trimmed };
+  }
+
+  let candidate = trimmed;
+  const tmeMatch = candidate.match(/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/([^/?#]+)/i);
+  if (tmeMatch && tmeMatch[1]) {
+    candidate = tmeMatch[1];
+  } else if (candidate.startsWith('@')) {
+    candidate = candidate.slice(1);
+  } else {
+    return null;
+  }
+
+  if (/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(candidate)) {
+    return { kind: 'username', value: `@${candidate}` };
+  }
+
+  return null;
+}
+
+export function evaluateBotPostPermission(
+  chatInfo: TgChat,
+  botMember: TgChatMember | null
+): string | undefined {
+  if (!botMember) return undefined;
+
+  if (botMember.status === 'left' || botMember.status === 'kicked') {
+    return 'The bot is not currently an active member of this chat. Broadcast mirroring will fail until the bot is added.';
+  }
+
+  if (chatInfo.type === 'channel') {
+    if (botMember.status !== 'administrator' && botMember.status !== 'creator') {
+      return 'The bot is not an administrator in this channel. Broadcast mirroring will fail until the bot is promoted with Post Messages permission.';
+    }
+    if (botMember.can_post_messages === false) {
+      return 'The bot lacks Post Messages permission in this channel. Broadcast mirroring will fail until Post Messages is enabled.';
+    }
+    return undefined;
+  }
+
+  if (chatInfo.type === 'group' || chatInfo.type === 'supergroup') {
+    if (botMember.status === 'administrator' || botMember.status === 'creator') {
+      return undefined;
+    }
+    if (botMember.status === 'restricted') {
+      if (botMember.is_member === false || botMember.can_send_messages === false) {
+        return 'The bot is currently restricted from sending messages in this group. Broadcast mirroring will fail until send permission is restored.';
+      }
+      return undefined;
+    }
+    if (botMember.status === 'member' && chatInfo.permissions?.can_send_messages === false) {
+      return 'This group currently disables Send Messages for non-admin members. Promote the bot or enable member messaging so mirroring succeeds.';
+    }
+  }
+
+  return undefined;
+}
 
 export function getBroadcasterStub(env: Env) {
   const id = env.BROADCASTER.idFromName('global');
@@ -132,7 +204,7 @@ export async function handleAdminMessage(
       return;
     }
 
-    if (/^-?\d{5,20}$/.test(subArg)) {
+    if (normalizeMirrorTargetInput(subArg)) {
       await linkSharingDestinationById(env, chatId, subArg, undefined, undefined, false);
       return;
     }
@@ -142,7 +214,8 @@ export async function handleAdminMessage(
       chatId,
       `<b>Mirror Settings Usage</b>\n\n` +
         `• <code>/mirror</code> — View Mirror Settings &amp; delivery details\n` +
-        `• <code>/mirror &lt;chat_id&gt;</code> — Link a mirror group or channel\n` +
+        `• <code>/mirror &lt;chat_id or @username&gt;</code> — Link a mirror group or channel\n` +
+        `• <code>/mirror</code> inside a group — Auto-link that group privately in DM\n` +
         `• <code>/mirror pause</code> — Pause mirroring without removing\n` +
         `• <code>/mirror resume</code> — Resume mirroring\n` +
         `• <code>/mirror clear</code> — Remove mirror destination\n\n` +
@@ -268,35 +341,68 @@ async function clearSharingDestinationAndReply(env: Env, adminChatId: number): P
 export async function verifyAndSaveMirrorDestination(
   env: Env,
   adminChatId: number,
-  targetId: string,
+  targetInput: string,
   fallbackTitle?: string,
   fallbackUsername?: string
 ): Promise<LinkMirrorResult> {
   const { SOURCE_ID } = getCreds(env);
+  const normalized = normalizeMirrorTargetInput(targetInput);
 
-  if (!/^-\d{5,20}$/.test(targetId) || Number(targetId) >= 0) {
+  if (!normalized) {
     return {
       ok: false,
-      reason: 'Group and channel IDs must be negative.',
-      htmlError: `<b>Invalid Chat ID</b>\n\nGroup and channel IDs must be negative (for example <code>-1001234567890</code>).`,
+      reason: 'Use a negative chat ID or public @username.',
+      htmlError: `<b>Invalid Mirror Target</b>\n\nProvide a negative group/channel ID (for example <code>-1001234567890</code>) or a public handle (for example <code>@yourchannel</code>).`,
     };
   }
 
-  if (SOURCE_ID && targetId === SOURCE_ID) {
+  if (normalized.kind === 'id' && SOURCE_ID && normalized.value === SOURCE_ID) {
     return {
       ok: false,
       reason: 'Cannot mirror to your Source chat.',
-      htmlError: `<b>Invalid Mirror Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(targetId)}</code>) as the mirror destination.`,
+      htmlError: `<b>Invalid Mirror Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(normalized.value)}</code>) as the mirror destination.`,
     };
   }
 
-  const chatInfo = await TelegramAPI.getChat(env, targetId);
-  if (!chatInfo || chatInfo.type === 'private') {
+  const chatInfo = await TelegramAPI.getChat(env, normalized.value);
+  if (!chatInfo) {
     return {
       ok: false,
       reason: 'Bot cannot access this chat. Add the bot first.',
-      htmlError: `<b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot is a member of <code>${escapeHtml(targetId)}</code> (or admin with post permission for channels), then try again.`,
+      htmlError: `<b>Bot Cannot Access Selected Chat</b>\n\nEnsure the bot is a member of <code>${escapeHtml(normalized.value)}</code> (or admin with post permission for channels), then try again.`,
     };
+  }
+
+  if (chatInfo.type === 'private') {
+    return {
+      ok: false,
+      reason: 'Only groups and channels can be linked.',
+      htmlError: `<b>Invalid Mirror Target</b>\n\n<code>${escapeHtml(normalized.value)}</code> resolves to a private user chat. Only groups and channels can be configured as a mirror destination.`,
+    };
+  }
+
+  const resolvedChatId = String(chatInfo.id);
+  if (!/^-\d{5,20}$/.test(resolvedChatId) || Number(resolvedChatId) >= 0) {
+    return {
+      ok: false,
+      reason: 'Resolved chat is not a valid group or channel.',
+      htmlError: `<b>Invalid Mirror Target</b>\n\nCould not resolve a valid group or channel ID for <code>${escapeHtml(normalized.value)}</code>.`,
+    };
+  }
+
+  if (SOURCE_ID && resolvedChatId === SOURCE_ID) {
+    return {
+      ok: false,
+      reason: 'Cannot mirror to your Source chat.',
+      htmlError: `<b>Invalid Mirror Destination</b>\n\nYou cannot select your Source Channel/Group (<code>${escapeHtml(resolvedChatId)}</code>) as the mirror destination.`,
+    };
+  }
+
+  let permissionWarning: string | undefined;
+  const botIdentity = await TelegramAPI.getBotIdentity(env);
+  if (botIdentity.id > 0) {
+    const botMember = await TelegramAPI.getChatMember(env, resolvedChatId, botIdentity.id);
+    permissionWarning = evaluateBotPostPermission(chatInfo, botMember);
   }
 
   const chatTitle = chatInfo.title || fallbackTitle || 'Mirror Destination';
@@ -304,7 +410,7 @@ export async function verifyAndSaveMirrorDestination(
   const chatUsername = formatTelegramHandle(chatInfo.username || fallbackUsername);
 
   await Repository.setSharingDestination(env, {
-    chatId: targetId,
+    chatId: resolvedChatId,
     chatTitle,
     chatType,
     chatUsername,
@@ -313,7 +419,7 @@ export async function verifyAndSaveMirrorDestination(
 
   const saved = await Repository.getSharingDestination(env);
   const destination: SharingDestinationRecord = saved || {
-    chatId: targetId,
+    chatId: resolvedChatId,
     chatTitle,
     chatType,
     chatUsername,
@@ -330,7 +436,7 @@ export async function verifyAndSaveMirrorDestination(
     lastError: '',
   };
 
-  return { ok: true, destination };
+  return { ok: true, destination, permissionWarning };
 }
 
 async function linkSharingDestinationById(
@@ -357,6 +463,9 @@ async function linkSharingDestinationById(
 
   if (removeReplyKeyboard) {
     const dest = result.destination;
+    const warningBlock = result.permissionWarning
+      ? `\n\n<b>Permission Warning</b>\n<i>${escapeHtml(result.permissionWarning)}</i>`
+      : '';
     await TelegramAPI.sendMessage(
       env,
       adminChatId,
@@ -365,8 +474,9 @@ async function linkSharingDestinationById(
         `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
         `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
         (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
-        `• <b>Mirror State:</b> <code>Active</code>\n\n` +
-        `All future broadcasts will automatically mirror to this destination. Send <code>/mirror</code> anytime to pause or view delivery details.`,
+        `• <b>Mirror State:</b> <code>Active</code>` +
+        warningBlock +
+        `\n\nAll future broadcasts will automatically mirror to this destination. Send <code>/mirror</code> anytime to pause or view delivery details.`,
       { remove_keyboard: true }
     );
     return;
@@ -375,8 +485,65 @@ async function linkSharingDestinationById(
   await TelegramAPI.sendMessage(
     env,
     adminChatId,
-    buildConfigPanelText(result.destination),
+    buildConfigPanelText(result.destination, result.permissionWarning),
     getConfigInlineKeyboard(result.destination)
+  );
+}
+
+/**
+ * Links an already-joined group or supergroup when an authorized Lumiere moderator
+ * taps "Add to Group" (?startgroup=mirror) or runs /mirror inside that group.
+ * Always confirms privately in the moderator's DM and never replies in the group.
+ */
+export async function handleGroupMirrorLinkCommand(
+  env: Env,
+  msg: TgMessage,
+  isStartMirrorPayload: boolean
+): Promise<void> {
+  const { ADMIN_IDS, SOURCE_ID } = getCreds(env);
+  const adminId = Number(msg.from?.id || 0);
+  if (!adminId || !ADMIN_IDS.includes(adminId)) return;
+
+  const groupChatId = String(msg.chat.id);
+  if (SOURCE_ID && groupChatId === SOURCE_ID) return;
+
+  if (isStartMirrorPayload) {
+    const existing = await Repository.getSharingDestination(env);
+    if (
+      existing &&
+      existing.chatId === groupChatId &&
+      Date.now() - existing.updatedAt < GROUP_AUTOLINK_DEDUP_WINDOW_MS
+    ) {
+      return;
+    }
+  }
+
+  const result = await verifyAndSaveMirrorDestination(
+    env,
+    adminId,
+    groupChatId,
+    msg.chat.title,
+    msg.chat.username
+  );
+
+  if (!result.ok) {
+    await TelegramAPI.sendMessage(env, adminId, result.htmlError);
+    return;
+  }
+
+  const dest = result.destination;
+  await TelegramAPI.sendMessage(
+    env,
+    adminId,
+    buildAutoLinkedMirrorText({
+      chatTitle: dest.chatTitle,
+      chatType: dest.chatType,
+      chatId: dest.chatId,
+      chatUsername: dest.chatUsername,
+      permissionWarning: result.permissionWarning,
+      source: 'group_command',
+    }),
+    getMirrorAutoLinkedKeyboard()
   );
 }
 

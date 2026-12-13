@@ -203,7 +203,10 @@ export function formatDestinationType(chatType: string | null | undefined): stri
   return 'Unknown';
 }
 
-export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): string {
+export function buildMirrorSettingsText(
+  dest: SharingDestinationRecord | null,
+  permissionWarning?: string
+): string {
   if (!dest) {
     return (
       `<b>Mirror Settings</b>\n\n` +
@@ -211,7 +214,7 @@ export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): 
       `• <b>Mirror Destination:</b> <i>None configured</i>\n` +
       `• <b>Mirror State:</b> <code>Inactive</code>\n` +
       `• <b>Supported Targets:</b> <i>Group or Channel</i>\n\n` +
-      `<i>Tap <b>Select Destination</b> below or send <code>/mirror &lt;chat_id&gt;</code> (alias <code>/config &lt;chat_id&gt;</code>).</i>`
+      `<i>Tap <b>Select Destination</b> below, run <code>/mirror</code> inside an existing group, or send <code>/mirror &lt;chat_id or @username&gt;</code>.</i>`
     );
   }
 
@@ -233,6 +236,10 @@ export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): 
     ? `\n• <b>Last Error:</b> <code>${escapeHtml(dest.lastError.slice(0, 180))}</code>`
     : '';
 
+  const warningBlock = permissionWarning
+    ? `\n\n<b>Permission Warning</b>\n<i>${escapeHtml(permissionWarning)}</i>`
+    : '';
+
   return (
     `<b>Mirror Settings</b>\n\n` +
     `Broadcasts mirror automatically to this destination alongside your approved subscribers.\n\n` +
@@ -248,8 +255,9 @@ export function buildMirrorSettingsText(dest: SharingDestinationRecord | null): 
     `• <b>Lifetime Mirrored:</b> <code>${dest.totalBroadcasts}</code> drops · <code>${dest.totalItemsDelivered.toLocaleString()}</code> items\n` +
     `• <b>Failed / Partial Drops:</b> <code>${dest.totalFailures}</code>` +
     errorBlock +
-    `\n• <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>\n\n` +
-    `<i>Commands: <code>/mirror &lt;chat_id&gt;</code> · <code>/mirror pause</code> · <code>/mirror resume</code> · <code>/mirror clear</code> (alias <code>/config</code>)</i>`
+    `\n• <b>Updated:</b> <code>${getFormattedIST(new Date(dest.updatedAt))}</code>` +
+    warningBlock +
+    `\n\n<i>Commands: <code>/mirror &lt;chat_id or @username&gt;</code> · <code>/mirror pause</code> · <code>/mirror resume</code> · <code>/mirror clear</code> (alias <code>/config</code>)</i>`
   );
 }
 
@@ -304,7 +312,7 @@ export function buildMirrorSelectorText(
   if (chats.length === 0) {
     return (
       `<b>Select Mirror Destination</b>\n\n` +
-      `No groups or channels are tracked yet. Add the bot to a group or channel using the buttons below (it will auto-link as your Mirror Destination), or link an existing chat by sending <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
+      `No groups or channels are tracked yet. Add the bot to a group or channel using the buttons below, run <code>/mirror</code> inside an existing group, or send <code>/mirror &lt;chat_id or @username&gt;</code>.\n\n` +
       `• <b>Tracked Chats:</b> <code>0</code>\n` +
       activeLine
     );
@@ -312,7 +320,7 @@ export function buildMirrorSelectorText(
 
   return (
     `<b>Select Mirror Destination</b>\n\n` +
-    `Choose a group or channel below, add the bot to a new chat to auto-link it, or send <code>/mirror &lt;chat_id&gt;</code>.\n\n` +
+    `Choose a group or channel below, add the bot to a chat, run <code>/mirror</code> inside an existing group, or send <code>/mirror &lt;chat_id or @username&gt;</code>.\n\n` +
     `• <b>Tracked Chats:</b> <code>${chats.length}</code>\n` +
     activeLine +
     pageLine
@@ -377,16 +385,28 @@ export function buildAutoLinkedMirrorText(dest: {
   chatType: string;
   chatId: string;
   chatUsername?: string;
+  permissionWarning?: string;
+  source?: 'joined' | 'group_command';
 }): string {
+  const leadText =
+    dest.source === 'group_command'
+      ? `Linked this ${formatDestinationType(dest.chatType).toLowerCase()} as your active Mirror Destination.`
+      : `The bot was added to a new ${formatDestinationType(dest.chatType).toLowerCase()} and automatically set it as the active Mirror Destination.`;
+
+  const warningBlock = dest.permissionWarning
+    ? `\n<b>Permission Warning</b>\n<i>${escapeHtml(dest.permissionWarning)}</i>\n`
+    : '';
+
   return (
     `<b>Mirror Destination Auto-Linked</b>\n\n` +
-    `The bot was added to a new ${formatDestinationType(dest.chatType).toLowerCase()} and automatically set it as the active Mirror Destination.\n\n` +
+    `${leadText}\n\n` +
     `• <b>Name:</b> <code>${escapeHtml(dest.chatTitle)}</code>\n` +
     `• <b>Type:</b> <code>${formatDestinationType(dest.chatType)}</code>\n` +
     `• <b>Chat ID:</b> <code>${escapeHtml(dest.chatId)}</code>\n` +
     (dest.chatUsername ? `• <b>Username:</b> <code>${escapeHtml(dest.chatUsername)}</code>\n` : '') +
-    `• <b>Mirror State:</b> <code>Active</code>\n\n` +
-    `<i>Open Mirror Settings below to switch, pause, or remove this destination anytime.</i>`
+    `• <b>Mirror State:</b> <code>Active</code>\n` +
+    warningBlock +
+    `\n<i>Open Mirror Settings below to switch, pause, or remove this destination anytime.</i>`
   );
 }
 

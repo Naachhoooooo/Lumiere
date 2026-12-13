@@ -9,11 +9,18 @@ import type {
   ReplyMarkup,
   TgApiResponse,
   TgChat,
+  TgChatMember,
   TgMessage,
   TgUser,
 } from '../types/telegram';
 
-const cachedBotUsernameByToken = new Map<string, string>();
+const cachedBotIdentityByToken = new Map<string, { id: number; username: string }>();
+
+function parseBotIdFromToken(botToken: string): number {
+  const prefix = botToken.split(':')[0] || '';
+  const parsed = Number(prefix);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
 
 export type CopyMessagesOutcome =
   | { kind: 'ok'; copiedCount: number }
@@ -191,22 +198,41 @@ export const TelegramAPI = {
     return this.call<TgChat>(env, 'getChat', { chat_id: chatId });
   },
 
+  getChatMember(
+    env: Env,
+    chatId: number | string,
+    userId: number
+  ): Promise<TgChatMember | null> {
+    return this.call<TgChatMember>(env, 'getChatMember', {
+      chat_id: chatId,
+      user_id: userId,
+    });
+  },
+
   getMe(env: Env): Promise<TgUser | null> {
     return this.call<TgUser>(env, 'getMe', {});
   },
 
-  async getBotUsername(env: Env): Promise<string> {
+  async getBotIdentity(env: Env): Promise<{ id: number; username: string }> {
     const { BOT_TOKEN } = getCreds(env);
-    if (!BOT_TOKEN) return '';
-    const cached = cachedBotUsernameByToken.get(BOT_TOKEN);
+    if (!BOT_TOKEN) return { id: 0, username: '' };
+
+    const cached = cachedBotIdentityByToken.get(BOT_TOKEN);
     if (cached) return cached;
 
     const me = await this.getMe(env);
-    const clean = (me?.username || '').trim().replace(/^@+/, '');
-    if (clean) {
-      cachedBotUsernameByToken.set(BOT_TOKEN, clean);
+    const id = Number(me?.id || 0) || parseBotIdFromToken(BOT_TOKEN);
+    const username = (me?.username || '').trim().replace(/^@+/, '');
+
+    if (id > 0 && username) {
+      cachedBotIdentityByToken.set(BOT_TOKEN, { id, username });
     }
-    return clean;
+    return { id, username };
+  },
+
+  async getBotUsername(env: Env): Promise<string> {
+    const identity = await this.getBotIdentity(env);
+    return identity.username;
   },
 
   /**
